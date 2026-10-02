@@ -725,7 +725,8 @@ export class AutoWikilinkEngine {
         try {
             const result = await this.utilsEngine.callOpenAIStructured({
                 userPrompt: prompt,
-                model: "gpt-4.1-nano",
+                model: "gpt-6-luna", // Small tier
+                reasoningEffort: "none",
                 schemaName: "candidate_filter_batched",
                 schema: z.object({
                     results: z.array(
@@ -941,7 +942,8 @@ Return the best matching candidate ID, or "none" if no candidate is appropriate.
             const result = await this.utilsEngine.callOpenAIStructured({
                 systemPrompt,
                 userPrompt,
-                model: "gpt-4.1-mini",
+                model: "gpt-6-luna", // Medium tier
+                reasoningEffort: "none",
                 schemaName: "candidate_selection",
                 schema: z.object({
                     reasoning: z.string(),

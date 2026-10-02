@@ -71,9 +71,10 @@ export class UtilsEngine {
         temperature?: number;
         responseFormat?: object;
         model?: string;
+        reasoningEffort?: "none";
         maxCompletionTokens?: number;
     }): Promise<string> {
-        const { systemPrompt, userPrompt, temperature, responseFormat, model, maxCompletionTokens } = params;
+        const { systemPrompt, userPrompt, temperature, responseFormat, model, maxCompletionTokens, reasoningEffort } = params;
 
         const messages = [
             ...(systemPrompt ? [{ role: "system", content: systemPrompt }] : []),
@@ -84,6 +85,7 @@ export class UtilsEngine {
             messages,
             temperature,
             response_format: responseFormat,
+            ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
             max_completion_tokens: maxCompletionTokens ?? 16384,
         };
         const response = await requestUrl({
@@ -105,6 +107,7 @@ export class UtilsEngine {
         userPrompt: string;
         temperature?: number;
         model?: string;
+        reasoningEffort?: "none";
         schemaName: string;
         schema: T;
     }): Promise<z.infer<T>> {
