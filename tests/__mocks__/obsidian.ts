@@ -40,6 +40,13 @@ export async function requestUrl(options: {
     };
 }
 
+// ── normalizePath ─────────────────────────────────────────────────────────────
+/** Approximation of Obsidian's normalizePath: forward slashes, no duplicate/leading/trailing slashes. */
+export function normalizePath(path: string): string {
+    const cleaned = path.replace(/\\/g, "/").replace(/\/+/g, "/").replace(/^\/|\/$/g, "");
+    return cleaned === "" ? "/" : cleaned.normalize("NFC");
+}
+
 // ── TFile / TFolder ───────────────────────────────────────────────────────────
 export class TFile {
     name: string;

@@ -32,6 +32,7 @@ interface TranscriptionSettings {
     verbosity: number;
     openaiKey: string;
     pipelineDefinitionsFolder: string;
+    runLogFolder: string;
     lastModifiedFrontmatterField: string;
     dateCreatedFrontmatterField: string;
     /** When true, starts a local HTTP test server on plugin load. Set in data.json — not exposed in the UI. */
@@ -43,6 +44,7 @@ const DEFAULT_SETTINGS: TranscriptionSettings = {
     verbosity: 1,
     openaiKey: "",
     pipelineDefinitionsFolder: "",
+    runLogFolder: "",
     lastModifiedFrontmatterField: "",
     dateCreatedFrontmatterField: "",
     testMode: false,
@@ -84,6 +86,19 @@ class TranscriptionSettingTab extends PluginSettingTab {
                         await this.plugin.saveSettings();
                     }),
             );
+
+        new Setting(containerEl)
+            .setName("Run log folder")
+            .setDesc("Vault folder for full transcription logs (one JSON per recording), for example Logs/Journal Transcription. Logs include journal text, model prompts and responses, suggested links, and your notes, and sync with the vault. Leave blank to disable.")
+            .addText((text) => {
+                text.setPlaceholder("Logs/Journal Transcription").setValue(this.plugin.settings.runLogFolder);
+                const saveFolder = async (value: string) => {
+                    this.plugin.settings.runLogFolder = value.trim();
+                    await this.plugin.saveSettings();
+                };
+                new FolderSuggest(this.app, text.inputEl, saveFolder);
+                text.onChange(saveFolder);
+            });
 
         new Setting(containerEl).setName("OpenAI Settings").setClass("openai-settings").setHeading();
 

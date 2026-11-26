@@ -1,9 +1,10 @@
-import { App, Modal, Notice, TFile, FuzzySuggestModal, TextComponent, FuzzyMatch } from "obsidian";
+import { App, Modal, Notice, TFile, FuzzySuggestModal, TextComponent, FuzzyMatch, setIcon } from "obsidian";
 import { SelectionConfidence } from "./engines/selectionConfidence";
 import type { EntityFileSelection } from "./engines/autoWikilinkEngine";
 import { tryCorrectSpelling } from "./engines/autoWikilinkEngine";
 import { EnrichedFile, UtilsEngine } from "./engines/utilsEngine";
 import type { SuspendedSelection } from "./engines/autoWikilinkEngine";
+import type { ReviewChoice } from "./runLog";
 
 /**
  * @file
@@ -38,7 +39,7 @@ export class ResolveEntityModal extends Modal {
     private selectedFiles: (TFile | null)[] = [];
     private newFileComponents: (TextComponent | null)[] = [];
     private newFileAliasComponents: (TextComponent | null)[] = [];
-    private choices: ("link" | "new" | "ignore")[] = [];
+    private choices: ReviewChoice[] = [];
     /** null = toggle not shown (name already known); true/false = toggle shown + checked state */
     private misspellingToggles: (boolean | null)[] = [];
     /** User-chosen display name override when phonetic correction fails; null = not set */
@@ -52,6 +53,7 @@ export class ResolveEntityModal extends Modal {
         utilsEngine: UtilsEngine,
         onComplete: (s: EntityFileSelection[] | null) => void,
         onSuspend?: (s: SuspendedSelection[]) => void,
+        private readonly runNote?: { value: string },
     ) {
         super(app);
         this.modalEl.addClass("resolve-entity-modal");
@@ -74,6 +76,7 @@ export class ResolveEntityModal extends Modal {
         if (this.selections.length === 0) {
             new Notice("No entities found.");
             this.isClosing = true;
+            this.onComplete([]);
             this.close();
             return;
         }
@@ -108,6 +111,7 @@ export class ResolveEntityModal extends Modal {
                 ),
                 confidence: sel.confidence,
                 userChoice,
+                reviewNote: sel.reviewNote?.trim() || undefined,
                 chosenFilePath:
                     userChoice === "link" ? (this.selectedFiles[idx]?.path ?? undefined) : undefined,
                 newFileName:
@@ -251,24 +255,20 @@ export class ResolveEntityModal extends Modal {
                 const hasCandidates =
                     entitySel.entityWithFileCandidates.candidates &&
                     entitySel.entityWithFileCandidates.candidates.length > 0;
-                const shouldPreSelectNew = !!entitySel.newFile;
-                const shouldPreSelectLink = !shouldPreSelectNew && (hasAiSelection || hasCandidates);
-                const shouldPreSelectIgnore = !shouldPreSelectNew && !shouldPreSelectLink;
+                // A choice restored from a paused review wins over the defaults.
+                const savedChoice = entitySel.reviewChoice === "not_entity" ? "ignore" : entitySel.reviewChoice;
+                const initialChoice: ReviewChoice = savedChoice
+                    ?? (entitySel.newFile ? "new" : (hasAiSelection || hasCandidates) ? "link" : "ignore");
 
-                this.choices[idx] = shouldPreSelectNew ? "new" : shouldPreSelectLink ? "link" : "ignore";
+                this.choices[idx] = initialChoice;
 
-                const linkRadio = radioContainer.createEl("input", {
-                    attr: { type: "radio", name: `choice-${idx}`, value: "link",
-                        ...(shouldPreSelectLink ? { checked: "checked" } : {}) },
+                const makeRadio = (value: ReviewChoice) => radioContainer.createEl("input", {
+                    attr: { type: "radio", name: `choice-${idx}`, value,
+                        ...(initialChoice === value ? { checked: "checked" } : {}) },
                 }) as HTMLInputElement;
-                const newRadio = radioContainer.createEl("input", {
-                    attr: { type: "radio", name: `choice-${idx}`, value: "new",
-                        ...(shouldPreSelectNew ? { checked: "checked" } : {}) },
-                }) as HTMLInputElement;
-                const ignoreRadio = radioContainer.createEl("input", {
-                    attr: { type: "radio", name: `choice-${idx}`, value: "ignore",
-                        ...(shouldPreSelectIgnore ? { checked: "checked" } : {}) },
-                }) as HTMLInputElement;
+                const linkRadio = makeRadio("link");
+                const newRadio = makeRadio("new");
+                const ignoreRadio = makeRadio("ignore");
 
                 // Segmented button row
                 const segmentGroup = container.createDiv("resolve-entity-segment-group");
@@ -284,6 +284,7 @@ export class ResolveEntityModal extends Modal {
                 const ignoreSegment = segmentGroup.createEl("button", { text: "Ignore" });
                 ignoreSegment.type = "button";
                 ignoreSegment.addClass("resolve-entity-segment");
+                ignoreSegment.title = "Leave this unlinked.";
 
                 // File detail area — shown below segments when Link or New is active
                 const fileArea = container.createDiv("resolve-entity-file-area");
@@ -437,16 +438,26 @@ export class ResolveEntityModal extends Modal {
                 ignoreSegment.onclick = () => { ignoreRadio.checked = true; this.choices[idx] = "ignore"; updateVisibility(); };
 
                 updateVisibility();
+
+                if (this.runNote) {
+                    this.addFeedback(nameRow, "Feedback on " + entitySel.entityWithFileCandidates.entity.canonicalName,
+                        entitySel.reviewNote ?? "", (value) => { entitySel.reviewNote = value; });
+                }
             }
         }
 
+        const note = this.runNote;
         const controls = contentEl.createDiv("resolve-entity-controls");
+        if (note) {
+            this.addFeedback(controls, "Feedback on this run", note.value,
+                (value) => { note.value = value; });
+        }
 
         const applyBtn = controls.createEl("button", { text: "Apply" });
         applyBtn.type = "submit";
 
         form.addEventListener("keydown", (e) => {
-            if (e.key === "Enter") {
+            if (e.key === "Enter" && !(e.target instanceof HTMLElement && e.target.closest("textarea, button"))) {
                 e.preventDefault();
                 applyBtn.click();
             }
@@ -458,6 +469,32 @@ export class ResolveEntityModal extends Modal {
         };
     }
 
+    private addFeedback(
+        buttonParent: HTMLElement, label: string,
+        value: string, onInput: (value: string) => void,
+    ): void {
+        const button = buttonParent.createEl("button", {
+            cls: "clickable-icon transcription-feedback",
+            attr: { type: "button", "aria-label": label, title: label, "aria-haspopup": "dialog" },
+        });
+        setIcon(button, "message-square-warning");
+        if (!button.querySelector("svg")) setIcon(button, "message-square-exclamation-point");
+        // Older Obsidian releases bundle a smaller Lucide set.
+        if (!button.querySelector("svg")) {
+            setIcon(button, "message-square");
+            button.querySelector("svg")?.createSvg("path", { attr: { d: "M12 7v5m0 3h.01" } });
+        }
+        const updateIndicator = () => button.classList.toggle("has-feedback", Boolean(value.trim()));
+        updateIndicator();
+        button.addEventListener("click", () => {
+            new FeedbackModal(this.app, label, value, (next) => {
+                value = next;
+                onInput(next);
+                updateIndicator();
+            }, button).open();
+        });
+    }
+
     private handleApply(form: HTMLFormElement): void {
         this.isApplying = true;
 
@@ -467,6 +504,7 @@ export class ResolveEntityModal extends Modal {
             current.selectedFile = undefined;
             current.newFile = undefined;
             current.wasManuallyResolved = true;
+            current.reviewChoice = choice === "link" || choice === "new" ? choice : "ignore";
 
             if (choice === "new") {
                 const name = this.newFileComponents[idx]?.getValue().trim();
@@ -487,6 +525,61 @@ export class ResolveEntityModal extends Modal {
 
         this.onComplete(this.selections);
         this.close();
+    }
+}
+
+class FeedbackModal extends Modal {
+    private viewport: VisualViewport | null = null;
+
+    constructor(app: App, private label: string, private value: string,
+                private onInput: (value: string) => void, private trigger: HTMLElement) {
+        super(app);
+        this.modalEl.addClass("transcription-feedback-modal");
+    }
+
+    private fitViewport = (): void => {
+        if (!this.viewport) return;
+        this.modalEl.style.setProperty("--feedback-visible-height", this.viewport.height + "px");
+        this.modalEl.style.setProperty("--feedback-visible-top", this.viewport.offsetTop + "px");
+    };
+
+    onOpen(): void {
+        this.titleEl.setText(this.label);
+        const info = this.titleEl.createEl("button", {
+            cls: "clickable-icon transcription-feedback-info",
+            attr: { type: "button", "aria-label": "How feedback is used", "aria-expanded": "false" },
+        });
+        setIcon(info, "info");
+        const help = this.contentEl.createEl("p", {
+            cls: "transcription-feedback-help",
+            text: "Your feedback is saved in this run’s log in your vault so you can review what went wrong and improve future transcriptions.",
+        });
+        help.hidden = true;
+        info.addEventListener("click", () => {
+            help.hidden = !help.hidden;
+            info.setAttribute("aria-expanded", String(!help.hidden));
+        });
+        this.viewport = this.modalEl.ownerDocument.defaultView?.visualViewport ?? null;
+        this.fitViewport();
+        this.viewport?.addEventListener("resize", this.fitViewport);
+        this.viewport?.addEventListener("scroll", this.fitViewport);
+
+        const field = this.contentEl.createEl("textarea", {
+            cls: "transcription-feedback-field",
+            attr: { rows: "3", "aria-label": this.label },
+        });
+        field.value = this.value;
+        field.addEventListener("input", () => this.onInput(field.value));
+        const done = this.contentEl.createEl("button", { text: "Done", attr: { type: "button" } });
+        done.addEventListener("click", () => this.close());
+        field.focus({ preventScroll: true });
+        field.setSelectionRange(field.value.length, field.value.length);
+    }
+
+    onClose(): void {
+        this.viewport?.removeEventListener("resize", this.fitViewport);
+        this.viewport?.removeEventListener("scroll", this.fitViewport);
+        this.trigger.focus({ preventScroll: true });
     }
 }
 

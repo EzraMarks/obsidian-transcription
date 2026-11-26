@@ -2,6 +2,7 @@ import { App, requestUrl, TFile, Vault } from "obsidian";
 import { TranscriptionSettings } from "src/settings";
 import { getPhoneticEncoding, PhoneticEncoding, toArray } from "src/utils";
 import { z } from "zod";
+import { errorType, ModelCallRecorder } from "src/runLog";
 
 /** Enriched Obsidian file */
 export interface EnrichedFile {
@@ -73,8 +74,11 @@ export class UtilsEngine {
         model?: string;
         reasoningEffort?: "none";
         maxCompletionTokens?: number;
+        /** Optional run-log recorder. Receives the exact request payload (no credentials) and the response text. */
+        record?: ModelCallRecorder;
+        purpose?: string;
     }): Promise<string> {
-        const { systemPrompt, userPrompt, temperature, responseFormat, model, maxCompletionTokens, reasoningEffort } = params;
+        const { systemPrompt, userPrompt, temperature, responseFormat, model, maxCompletionTokens, reasoningEffort, record, purpose } = params;
 
         const messages = [
             ...(systemPrompt ? [{ role: "system", content: systemPrompt }] : []),
@@ -88,18 +92,26 @@ export class UtilsEngine {
             ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
             max_completion_tokens: maxCompletionTokens ?? 16384,
         };
-        const response = await requestUrl({
-            url: "https://api.openai.com/v1/chat/completions",
-            method: "POST",
-            headers: {
-                Authorization: `Bearer ${this.settings.openaiKey}`,
-                "Content-Type": "application/json",
-            },
-            contentType: "application/json",
-            body: JSON.stringify(payload),
-        });
+        const started = Date.now();
+        try {
+            const response = await requestUrl({
+                url: "https://api.openai.com/v1/chat/completions",
+                method: "POST",
+                headers: {
+                    Authorization: `Bearer ${this.settings.openaiKey}`,
+                    "Content-Type": "application/json",
+                },
+                contentType: "application/json",
+                body: JSON.stringify(payload),
+            });
 
-        return response.json.choices[0].message.content.trim();
+            const content: string = response.json.choices[0].message.content.trim();
+            record?.({ purpose: purpose ?? "openai_chat", request: payload, response: content, durationMs: Date.now() - started });
+            return content;
+        } catch (error) {
+            record?.({ purpose: purpose ?? "openai_chat", request: payload, durationMs: Date.now() - started, errorType: errorType(error) });
+            throw error;
+        }
     }
 
     async callOpenAIStructured<T extends z.ZodObject<z.ZodRawShape>>(params: {
@@ -110,6 +122,8 @@ export class UtilsEngine {
         reasoningEffort?: "none";
         schemaName: string;
         schema: T;
+        record?: ModelCallRecorder;
+        purpose?: string;
     }): Promise<z.infer<T>> {
         const { schemaName, schema, ...rest } = params;
         const response = await this.callOpenAI({ ...rest, responseFormat: toOpenAIResponseFormat(schemaName, schema) });

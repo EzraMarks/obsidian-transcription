@@ -6,7 +6,11 @@
 tests/
   __mocks__/obsidian.ts        Obsidian module stub (requestUrl → fetch, class stubs)
   scratch/                     Local test data — gitignored, never committed
-  autoWikilinkEngine.test.ts   Vitest integration test
+  autoWikilinkEngine.test.ts   Vitest integration test (live)
+  runLog.test.ts               Offline: RunLog file lifecycle, note saving, decision classes
+  runLogLifecycle.test.ts      Offline: pipeline pause/resume → one log, same note (fetch stubbed)
+  readRunLogs.test.ts          Offline: run-log reader (notes first, summaries, step extraction)
+  helpers/                     Shared offline test helpers
   README.md                    This file
 
 scripts/
@@ -23,6 +27,11 @@ scripts/
 
 Runs the Vitest test suite. These import the real TypeScript engine code and make live
 OpenAI API calls — they are integration tests, not unit tests.
+
+### Offline tests (`npm run test:offline`)
+
+Run-log and reader tests. They need no API key, test server or vault, and use synthetic
+data. The lifecycle test stubs `fetch` and fails on any unexpected URL.
 
 ### Interactive iteration scripts (`scripts/iterate-*.mjs`)
 

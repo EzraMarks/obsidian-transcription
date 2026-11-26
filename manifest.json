@@ -1,7 +1,7 @@
 {
     "id": "obsidian-transcription",
     "name": "Transcription",
-    "version": "3.4.0",
+    "version": "3.4.7",
     "minAppVersion": "0.15.0",
     "description": "Automatically transcribe audio files and run customizable AI-powered steps—cleanup, formatting, summarization, and auto-linking—to generate clean, structured Markdown notes.",
     "author": "Ezra Marks",

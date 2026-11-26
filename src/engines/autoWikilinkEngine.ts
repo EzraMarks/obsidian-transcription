@@ -9,6 +9,8 @@ import { EnrichedFile, UtilsEngine } from "./utilsEngine";
 import { extractSentence, findNearestHeading, getPhoneticEncoding, PhoneticEncoding, PhoneticMatch } from "../utils";
 import { ResolveEntityModal } from "src/resolveEntityModal";
 import { SelectionConfidence } from "./selectionConfidence";
+import { classifyLinkDecision, recorderFor } from "../runLog";
+import type { ModelCallRecorder, ReviewChoice, RunLog, StepLog } from "../runLog";
 
 import { MatchStrategy } from "src/pipelineDefinition";
 
@@ -32,6 +34,10 @@ export interface ExtractedEntity {
     canonicalName: string;
     type: string;
     occurrences: EntityOccurrence[];
+}
+
+function logFile({ file, aliases, misspellings, phoneticEncodings }: EnrichedFile) {
+    return { path: file.path, basename: file.basename, modifiedAt: file.stat.mtime, aliases, misspellings, phoneticEncodings };
 }
 
 export interface NewFile {
@@ -67,6 +73,50 @@ export interface EntityFileSelection {
     addMisspelling?: boolean;
     /** User-chosen display name when phonetic correction fails. If new (not in basename/aliases), gets saved as an alias. */
     preferredDisplayName?: string;
+    /** Explicit human choice from the review dialog (set on apply, or restored on resume). */
+    reviewChoice?: ReviewChoice;
+    reviewNote?: string;
+}
+
+export type LoggedSuggestion = {
+    entity: ExtractedEntity;
+    candidates: { path: string }[];
+    suggestedPath?: string;
+    confidence: SelectionConfidence;
+};
+
+const entityKey = (entity: { canonicalName: string; type: string }) => `${entity.canonicalName}|||${entity.type}`;
+
+/**
+ * One row per entity: the tagger's data, candidates, the initial machine suggestion and the
+ * final human choice and optional feedback.
+ */
+export function buildLinkDecisions(selections: EntityFileSelection[], suggestions: LoggedSuggestion[]) {
+    const suggestionByKey = new Map(suggestions.map((s) => [entityKey(s.entity), s]));
+    return selections.map((selection) => {
+        const entity = selection.entityWithFileCandidates.entity;
+        const suggestion = suggestionByKey.get(entityKey(entity));
+        const choice: ReviewChoice = selection.reviewChoice
+            ?? (selection.newFile ? "new" : selection.selectedFile ? "link" : "ignore");
+        const chosenPath = choice === "link" ? selection.selectedFile?.file.path : undefined;
+        return {
+            entity: entity.canonicalName,
+            type: entity.type,
+            surfaceForms: [...new Set(entity.occurrences.map((o) => o.displayName))],
+            candidatePaths: suggestion
+                ? suggestion.candidates.map((c) => c.path)
+                : selection.entityWithFileCandidates.candidates.map((c) => c.enrichedFile.file.path),
+            suggestedPath: suggestion?.suggestedPath,
+            suggestedConfidence: suggestion?.confidence ?? selection.confidence,
+            choice,
+            reviewNote: selection.reviewNote?.trim() || undefined,
+            chosenPath,
+            newFile: choice === "new" ? selection.newFile : undefined,
+            preferredDisplayName: selection.preferredDisplayName,
+            addMisspelling: selection.addMisspelling,
+            ...classifyLinkDecision({ suggestedPath: suggestion?.suggestedPath, choice, chosenPath }),
+        };
+    });
 }
 
 export class UserCancelledError extends Error {
@@ -80,7 +130,8 @@ export interface SuspendedSelection {
     entity: ExtractedEntity;
     candidatePaths: string[];
     confidence: SelectionConfidence;
-    userChoice: "link" | "new" | "ignore";
+    userChoice: ReviewChoice;
+    reviewNote?: string;
     chosenFilePath?: string;
     newFileName?: string;
     addMisspelling?: boolean;
@@ -88,6 +139,7 @@ export interface SuspendedSelection {
 }
 
 export interface SuspendedPipelineState {
+    runLog?: RunLog;
     parentFilePath: string;
     pipelineFilePath: string;
     autoWikilinkStepName: string;
@@ -202,14 +254,16 @@ export class AutoWikilinkEngine {
     private static readonly SEMANTIC_MAX_BATCHES = 2;
 
     /** Main entry point: applies auto-wikilinks to the given text */
-    async applyAutoWikilink(input: string, entityTypes: EntityTypeConfig[]): Promise<string> {
+    async applyAutoWikilink(input: string, entityTypes: EntityTypeConfig[], runLog?: RunLog, loggedStep?: StepLog): Promise<string> {
+        const record = recorderFor(loggedStep);
+
         // Tag all entity types in one LLM call
-        const taggedText = await this.generateTaggedText(input, entityTypes);
+        const taggedText = await this.generateTaggedText(input, entityTypes, record);
 
-        console.log("Tagged text", taggedText);
-
-        // Extract entities from the tagged text (each entity now carries its type)
+        // Extract entities from the tagged text (each entity now carries its type).
+        // The tagger's exact prompts and raw response are in loggedStep.modelCalls (purpose "entity_tagging").
         const extractedEntities = this.parseTaggedEntitiesFromText(taggedText);
+        if (loggedStep) loggedStep.details = { ...loggedStep.details, taggedText, extractedEntities };
 
         // Build enriched file pools per type
         const enrichedFilesByType = new Map<string, EnrichedFile[]>();
@@ -254,7 +308,11 @@ export class AutoWikilinkEngine {
             }),
         );
 
-        console.log("File candidates", entitiesWithMeta);
+        if (loggedStep?.details) {
+            loggedStep.details.candidatePools = Object.fromEntries(
+                Array.from(enrichedFilesByType, ([type, files]) => [type, files.map(logFile)]),
+            );
+        }
 
         // LLM-narrow entities that need it (batched per type since they share a candidate pool)
         const narrowedByEntity = new Map<string, FileCandidate[]>();
@@ -273,6 +331,7 @@ export class AutoWikilinkEngine {
             const batchResult = await this.narrowDownCandidatesBatched(
                 items.map((i) => i.entity),
                 sharedCandidates,
+                record,
             );
             for (const [name, narrowed] of batchResult) {
                 narrowedByEntity.set(`${name}|||${type}`, narrowed);
@@ -291,41 +350,28 @@ export class AutoWikilinkEngine {
                     candidates,
                 };
 
-                const { selectedFile, confidence } = await this.selectFromNarrowed(item.entity, candidates);
+                const { selectedFile, confidence } = await this.selectFromNarrowed(item.entity, candidates, record);
 
                 return { entityWithFileCandidates, selectedFile, confidence };
             }),
         );
 
-        console.log("Selections", selections);
-        console.log(
-            "Selections (but readable)",
-            JSON.stringify(
-                selections.map((it) => ({
-                    entity: it.entityWithFileCandidates.entity.canonicalName,
-                    fileChoice: it.selectedFile?.file.path,
+        if (loggedStep?.details) {
+            // Initial machine suggestion per entity, kept unchanged through pause/resume.
+            loggedStep.details.suggestions = selections.map((selection) => ({
+                entity: selection.entityWithFileCandidates.entity,
+                candidates: selection.entityWithFileCandidates.candidates.map(candidate => ({
+                    path: candidate.enrichedFile.file.path,
+                    matchedPhoneticEncoding: candidate.matchedPhoneticEncoding,
                 })),
-                null,
-                2,
-            ),
-        );
-
-        // Human resolve unresolved
-        const finalSelections = await this.openResolveModal(
-            selections, allEnrichedFiles, fileTypeTags, taggedText,
-        );
-
-        console.log(
-            "Final selections (but readable)",
-            JSON.stringify(
-                finalSelections.map((it) => ({
-                    entity: it.entityWithFileCandidates.entity.canonicalName,
-                    fileChoice: it.selectedFile?.file.path,
-                })),
-                null,
-                2,
-            ),
-        );
+                suggestedPath: selection.selectedFile?.file.path,
+                confidence: selection.confidence,
+            }));
+        }
+        await runLog?.save();
+        const finalSelections = await this.logReview(loggedStep, () => this.openResolveModal(
+            selections, allEnrichedFiles, fileTypeTags, taggedText, runLog,
+        ));
 
         // Persist any new transcription spellings as misspellings on the target files
         await this.updateMisspellingsFromSelections(finalSelections);
@@ -340,7 +386,7 @@ export class AutoWikilinkEngine {
      * Re-open the wikilink dialog from a saved suspended state, with fresh vault data.
      * Returns the final linked text, or throws UserCancelledError / UserSuspendedError.
      */
-    async resumeAutoWikilink(state: SuspendedPipelineState): Promise<string> {
+    async resumeAutoWikilink(state: SuspendedPipelineState, loggedStep?: StepLog): Promise<string> {
         // Rebuild allEnrichedFiles from live vault so newly-created notes appear
         const allEnrichedFiles = this.app.vault
             .getMarkdownFiles()
@@ -376,16 +422,43 @@ export class AutoWikilinkEngine {
                 confidence: saved.confidence,
                 addMisspelling: saved.addMisspelling,
                 preferredDisplayName: saved.preferredDisplayName,
+                reviewChoice: saved.userChoice,
+                reviewNote: saved.reviewNote,
             };
         });
 
-        const finalSelections = await this.openResolveModal(
-            selections, allEnrichedFiles, fileTypeTags, state.taggedText,
-        );
+        const finalSelections = await this.logReview(loggedStep, () => this.openResolveModal(
+            selections, allEnrichedFiles, fileTypeTags, state.taggedText, state.runLog,
+        ));
 
         await this.updateMisspellingsFromSelections(finalSelections);
         await this.persistNewAliases(finalSelections);
         return this.applyLinksToText(state.taggedText, finalSelections);
+    }
+
+    private async logReview(
+        loggedStep: StepLog | undefined, review: () => Promise<EntityFileSelection[]>,
+    ): Promise<EntityFileSelection[]> {
+        if (!loggedStep?.details) return review();
+        const details = loggedStep.details;
+        const started = performance.now();
+        try {
+            const selections = await review();
+            details.decisions = buildLinkDecisions(
+                selections, (details.suggestions as LoggedSuggestion[] | undefined) ?? [],
+            );
+            return selections;
+        } catch (error) {
+            if (error instanceof UserSuspendedError) {
+                // Keep every paused snapshot; the initial suggestions stay in details.suggestions.
+                const pauses = Array.isArray(details.reviewPauses) ? details.reviewPauses : [];
+                details.reviewPauses = [...pauses, { at: new Date().toISOString(), choices: error.selections }];
+            }
+            throw error;
+        } finally {
+            const previousMs = typeof details.reviewDurationMs === "number" ? details.reviewDurationMs : 0;
+            details.reviewDurationMs = previousMs + Math.round(performance.now() - started);
+        }
     }
 
     private async openResolveModal(
@@ -393,7 +466,12 @@ export class AutoWikilinkEngine {
         allEnrichedFiles: EnrichedFile[],
         fileTypeTags: Map<string, string[]>,
         taggedText: string,
+        runLog?: RunLog,
     ): Promise<EntityFileSelection[]> {
+        // Nothing to review: the modal would close without resolving and hang the pipeline.
+        if (selections.length === 0) return [];
+
+        const note = runLog ? { value: runLog.note } : undefined;
         let suspendedSelections: SuspendedSelection[] | null = null;
         const finalSelections = await new Promise<EntityFileSelection[] | null>((resolve) => {
             new ResolveEntityModal(
@@ -404,8 +482,11 @@ export class AutoWikilinkEngine {
                 this.utilsEngine,
                 resolve,
                 (s) => { suspendedSelections = s; resolve(null); },
+                note,
             ).open();
         });
+
+        if (runLog && note && note.value.trim() !== runLog.note) await runLog.setNote(note.value);
 
         if (suspendedSelections !== null) {
             const err = new UserSuspendedError(taggedText, suspendedSelections);
@@ -420,7 +501,7 @@ export class AutoWikilinkEngine {
     /**
      * Tag entities in the text with <entity id="Canonical Name" type="...">...</entity>
      */
-    async generateTaggedText(input: string, entityTypes: EntityTypeConfig[]): Promise<string> {
+    async generateTaggedText(input: string, entityTypes: EntityTypeConfig[], record?: ModelCallRecorder): Promise<string> {
         const typeNames = entityTypes.map((et) => et.type);
         const typeList = typeNames.map((t) => `"${t}"`).join(", ");
         const typeDescriptions = entityTypes
@@ -459,6 +540,8 @@ export class AutoWikilinkEngine {
             systemPrompt,
             userPrompt,
             temperature: 0,
+            record,
+            purpose: "entity_tagging",
         });
 
         return response;
@@ -622,6 +705,7 @@ export class AutoWikilinkEngine {
     private async narrowDownCandidatesBatched(
         entities: ExtractedEntity[],
         candidates: FileCandidate[],
+        record?: ModelCallRecorder,
     ): Promise<Map<string, FileCandidate[]>> {
         if (entities.length === 0 || candidates.length === 0) {
             return new Map(entities.map((e) => [e.canonicalName, []]));
@@ -641,7 +725,7 @@ export class AutoWikilinkEngine {
 
         // If the candidate pool fits in one batch, send it directly
         if (candidates.length <= AutoWikilinkEngine.SEMANTIC_BATCH_SIZE) {
-            return this.narrowDownCandidatesSingleBatch(entities, candidates);
+            return this.narrowDownCandidatesSingleBatch(entities, candidates, record);
         }
 
         // Chunk candidates into batches and union the results across batches
@@ -653,7 +737,7 @@ export class AutoWikilinkEngine {
         console.log(`Narrowing ${candidates.length} candidates in ${chunks.length} batches for ${entities.length} entities`);
 
         const batchResults = await Promise.all(
-            chunks.map((chunk) => this.narrowDownCandidatesSingleBatch(entities, chunk)),
+            chunks.map((chunk) => this.narrowDownCandidatesSingleBatch(entities, chunk, record)),
         );
 
         // Union: for each entity, combine matches from all batches (deduplicated by file path)
@@ -681,6 +765,7 @@ export class AutoWikilinkEngine {
     private async narrowDownCandidatesSingleBatch(
         entities: ExtractedEntity[],
         candidates: FileCandidate[],
+        record?: ModelCallRecorder,
     ): Promise<Map<string, FileCandidate[]>> {
         if (entities.length === 0 || candidates.length === 0) {
             return new Map(entities.map((e) => [e.canonicalName, []]));
@@ -728,6 +813,8 @@ export class AutoWikilinkEngine {
                 model: "gpt-6-luna", // Small tier
                 reasoningEffort: "none",
                 schemaName: "candidate_filter_batched",
+                record,
+                purpose: "candidate_narrowing",
                 schema: z.object({
                     results: z.array(
                         z.object({
@@ -760,6 +847,7 @@ export class AutoWikilinkEngine {
     private async selectFromNarrowed(
         entity: ExtractedEntity,
         narrowed: FileCandidate[],
+        record?: ModelCallRecorder,
     ): Promise<{ selectedFile: EnrichedFile | undefined; confidence: SelectionConfidence }> {
         if (narrowed.length === 0) {
             return { selectedFile: undefined, confidence: SelectionConfidence.Unmatched };
@@ -767,7 +855,7 @@ export class AutoWikilinkEngine {
         if (narrowed.length === 1) {
             return { selectedFile: narrowed[0].enrichedFile, confidence: SelectionConfidence.Likely };
         }
-        const { candidate, confidence } = await this.selectFromFinalCandidates(entity, narrowed);
+        const { candidate, confidence } = await this.selectFromFinalCandidates(entity, narrowed, record);
         return {
             selectedFile: candidate?.enrichedFile,
             confidence: candidate ? confidence : SelectionConfidence.Unmatched,
@@ -803,6 +891,7 @@ export class AutoWikilinkEngine {
     private async selectFromFinalCandidates(
         entity: ExtractedEntity,
         candidates: FileCandidate[],
+        record?: ModelCallRecorder,
     ): Promise<{ candidate: FileCandidate | undefined; confidence: SelectionConfidence }> {
         // Pre-fetch backlinks for all candidates once — reused for both sorting and enrichment
         const backlinksByPath = new Map(
@@ -945,6 +1034,8 @@ Return the best matching candidate ID, or "none" if no candidate is appropriate.
                 model: "gpt-6-luna", // Medium tier
                 reasoningEffort: "none",
                 schemaName: "candidate_selection",
+                record,
+                purpose: `candidate_selection:${entity.type}:${entity.canonicalName}`,
                 schema: z.object({
                     reasoning: z.string(),
                     selectedCandidateId: z.string(),

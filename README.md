@@ -126,3 +126,24 @@ This step makes use of both the "aliases" frontmatter property, as well as the "
 ## License
 
 This project is released under the MIT License. See [LICENSE](LICENSE) for details.
+
+## Journal transcription run logs
+
+Set **Settings → Transcription → Run log folder** to a vault folder such as `Logs/Journal Transcription`
+to write one JSON file per recording. The same file is updated if link review is paused and resumed.
+Use **Link**, **New file**, or **Ignore** to resolve a suggestion. Tap its feedback icon to explain
+a choice, even when accepting the suggested match. The icon beside **Apply** records a note for
+the whole run. Applying or pausing the review saves both kinds of feedback.
+
+Logs sync with the vault. They contain journal text, candidate names and paths, and model inputs
+and outputs. Audio is referenced by path. The logger does not save credentials or raw provider
+errors. A review paused when Obsidian exits stays marked paused in the log.
+
+Start with the compact report. Read the run-level `note` and each step's `linkDecisions.feedback`
+for the reviewer's explanation. Use `--step` on one file to inspect that step's inputs and outputs.
+
+    node scripts/read-run-logs.mjs "<vault>/Logs/Journal Transcription"
+    node scripts/read-run-logs.mjs "<run.json>" --step journal_cleanup
+
+Keep raw logs out of Git and sanitize selected fixtures before sharing. Use `tests/scratch/` for
+private local fixtures. Run `npm run test:offline` for the logging and reader tests.

@@ -17,3 +17,11 @@ Use `/iterate-header-prompt` to work on the `journal_headers` system prompt. See
 ## Vault location
 
 The Obsidian vault root is at `../../..` relative to this plugin directory. Journal files are weekly markdown files at `Journal/YYYY-Www.md`, each containing multiple `##`-headed day entries.
+
+## Reviewing transcription runs
+
+Read notes and metadata first with `node scripts/read-run-logs.mjs <logs-folder-or-run.json>`.
+Check both the run-level `note` and per-suggestion `steps[].linkDecisions.feedback`.
+Use `--step <name>` with one run file for the full step. Keep raw logs out of Git and external
+services. Use `tests/scratch/` for private fixtures. The [README](README.md#journal-transcription-run-logs)
+describes link decisions and replay data. Use `npm run test:offline` for checks without live calls.

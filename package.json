@@ -1,6 +1,6 @@
 {
     "name": "obsidian-transcription",
-    "version": "3.4.0",
+    "version": "3.4.7",
     "description": "Obsidian plugin to create high-quality text transcriptions from any media file, on any device",
     "main": "main.js",
     "type": "module",
@@ -11,7 +11,8 @@
         "version": "node version-bump.mjs && git add manifest.json versions.json",
         "get_types": "npx openapi-typescript https://api.swiftink.io/openapi.json --output src/types/swiftink.d.ts",
         "iterate-header-prompt": "node scripts/iterate-header-prompt.mjs",
-        "test": "vitest run"
+        "test": "vitest run",
+        "test:offline": "vitest run tests/runLog.test.ts tests/runLogLifecycle.test.ts tests/readRunLogs.test.ts"
     },
     "keywords": [
         "audio transcription",

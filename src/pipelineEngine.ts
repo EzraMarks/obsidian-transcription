@@ -2,13 +2,14 @@ import he from "he";
 import { Vault, App, TFile, Notice } from "obsidian";
 import nunjucks from "nunjucks";
 import { z } from "zod";
-import { AutoWikilinkEngine, UserSuspendedError, SuspendedPipelineState } from "./engines/autoWikilinkEngine";
+import { AutoWikilinkEngine, UserCancelledError, UserSuspendedError, SuspendedPipelineState } from "./engines/autoWikilinkEngine";
 import { AudioTranscriptionEngine } from "./engines/audioTranscriptionEngine";
 import { PipelineStep, PipelineInputSource, PipelineDefinition, BasePipelineStep } from "./pipelineDefinition";
 import yaml from "yaml";
 import { PromptModal } from "./promptModal";
 import { TranscriptionSettings } from "./settings";
 import { StatusBar } from "./status";
+import { errorType, recorderFor, RunLog, StepLog } from "./runLog";
 import { getFilesFromGlob } from "./vaultGlob";
 import { UtilsEngine } from "./engines/utilsEngine";
 
@@ -34,8 +35,9 @@ export class PipelineEngine {
         return folder.children.filter((f): f is TFile => f instanceof TFile && f.extension === "md");
     }
 
-    async runPipeline(activeFile: TFile, inputFile: TFile, pipelineFile: TFile): Promise<string> {
+    async runPipeline(activeFile: TFile, inputFile: TFile, pipelineFile: TFile, runLog?: RunLog): Promise<string> {
         const pipelineDefinition = await this.parsePipelineDefinition(pipelineFile);
+        await runLog?.setPipeline(pipelineDefinition);
         if (!pipelineDefinition.steps?.length) {
             throw new Error("Pipeline has no steps.");
         }
@@ -47,7 +49,7 @@ export class PipelineEngine {
 
         for (const step of pipelineDefinition.steps) {
             const scopedContext = { ...context, ...results };
-            const result = await this.executeStepAndTag(step, scopedContext);
+            const result = await this.executeStepAndTag(step, scopedContext, runLog);
             if (result !== undefined) {
                 results[step.name] = result;
                 lastSuccessfulStepName = step.name;
@@ -62,23 +64,32 @@ export class PipelineEngine {
     }
 
     async resumeFromSuspended(state: SuspendedPipelineState): Promise<string> {
-        const linkedText = await this.autoWikilinkEngine.resumeAutoWikilink(state);
+        const runLog = state.runLog;
+        const loggedStep = runLog?.getPausedStep();
+        const linkedText = await this.recordStep(runLog, loggedStep, () =>
+            this.autoWikilinkEngine.resumeAutoWikilink(state, loggedStep),
+        );
 
         // Re-parse pipeline to get steps after auto_wikilink
         const pipelineFile = this.app.vault.getFileByPath(state.pipelineFilePath);
         if (!pipelineFile) throw new Error(`Pipeline file not found: ${state.pipelineFilePath}`);
         const pipelineDefinition = await this.parsePipelineDefinition(pipelineFile);
+        runLog?.recordResumedPipeline(pipelineDefinition);
 
         const autoWikilinkIdx = pipelineDefinition.steps.findIndex(
             (s) => s.name === state.autoWikilinkStepName,
         );
+        if (autoWikilinkIdx === -1) {
+            // Without this guard, slice(0) would rerun the whole pipeline, including transcription.
+            throw new Error(`Step "${state.autoWikilinkStepName}" is no longer in ${state.pipelineFilePath}; cannot resume.`);
+        }
         const remainingSteps = pipelineDefinition.steps.slice(autoWikilinkIdx + 1);
 
         let updatedContext = { ...state.scopedContext, [state.autoWikilinkStepName]: linkedText };
         let lastResult = linkedText;
 
         for (const step of remainingSteps) {
-            const result = await this.executeStepAndTag(step, updatedContext);
+            const result = await this.executeStepAndTag(step, updatedContext, runLog);
             if (result !== undefined) {
                 updatedContext = { ...updatedContext, [step.name]: result };
                 lastResult = result;
@@ -131,9 +142,10 @@ export class PipelineEngine {
         return context;
     }
 
-    private async executeStepAndTag(step: PipelineStep, context: Record<string, string>): Promise<string | undefined> {
+    private async executeStepAndTag(step: PipelineStep, context: Record<string, string>, runLog?: RunLog): Promise<string | undefined> {
+        const loggedStep = runLog?.beginStep(step.name, step.type);
         try {
-            return await this.executeStep(step, context);
+            return await this.recordStep(runLog, loggedStep, () => this.executeStep(step, context, runLog, loggedStep));
         } catch (error) {
             if (error instanceof UserSuspendedError) {
                 error.scopedContext = context;
@@ -143,17 +155,49 @@ export class PipelineEngine {
         }
     }
 
-    private async executeStep(step: PipelineStep, context: Record<string, string>): Promise<string | undefined> {
+    private async recordStep<T extends string | undefined>(
+        runLog: RunLog | undefined, loggedStep: StepLog | undefined, execute: () => Promise<T>,
+    ): Promise<T> {
+        if (!runLog || !loggedStep) return execute();
+        loggedStep.status = "running";
+        await runLog.save();
+        const started = performance.now();
+        try {
+            const output = await execute();
+            loggedStep.output = output;
+            loggedStep.status = output === undefined ? "skipped" : "completed";
+            return output;
+        } catch (error) {
+            if (error instanceof UserSuspendedError) loggedStep.status = "paused";
+            else if (error instanceof UserCancelledError) loggedStep.status = "cancelled";
+            else {
+                loggedStep.status = "failed";
+                loggedStep.errorType = errorType(error);
+            }
+            throw error;
+        } finally {
+            loggedStep.durationMs += Math.round(performance.now() - started);
+            await runLog.save();
+        }
+    }
+
+    private async executeStep(step: PipelineStep, context: Record<string, string>, runLog?: RunLog, loggedStep?: StepLog): Promise<string | undefined> {
         // TODO: Debug the "if" condition - seems to not work properly
         if (step.if) {
             const conditionResult = this.renderTemplatedString(step.if, context);
-            if (conditionResult !== "true") return undefined;
+            if (loggedStep) loggedStep.details = { ...loggedStep.details, condition: step.if, conditionResult };
+            if (conditionResult !== "true") {
+                if (loggedStep) loggedStep.input = { condition: step.if, context };
+                return undefined;
+            }
         }
 
         switch (step.type) {
             case "audio_transcription": {
                 const renderedFilePath = this.renderTemplatedString(step.file, context);
                 const audioFile = this.utilsEngine.getFileOrThrow(renderedFilePath);
+                // The recording itself is referenced by vault path, not copied into the log.
+                if (loggedStep) loggedStep.input = { audioPath: audioFile.path, model: "whisper-1" };
                 return this.audioTranscriptionEngine.transcribe(audioFile);
             }
 
@@ -170,6 +214,7 @@ export class PipelineEngine {
                     max_completion_tokens: 16384,
                 };
 
+                if (loggedStep) loggedStep.input = payload;
                 const response = await fetch("https://api.openai.com/v1/chat/completions", {
                     method: "POST",
                     headers: {
@@ -185,11 +230,14 @@ export class PipelineEngine {
 
             case "human": {
                 const renderedPrompt = he.decode(nunjucks.renderString(step.prompt, context));
+                if (loggedStep) loggedStep.input = { prompt: renderedPrompt };
                 new Notice(renderedPrompt);
                 return await this.waitForUserResponse(renderedPrompt);
             }
 
             case "templating": {
+                // Template plus the full context it was rendered with, so the output can be reproduced.
+                if (loggedStep) loggedStep.input = { template: step.template, context };
                 return he.decode(nunjucks.renderString(step.template, context));
             }
 
@@ -211,7 +259,15 @@ export class PipelineEngine {
                     };
                 });
                 const input = he.decode(nunjucks.renderString(step.input, context));
-                return await this.autoWikilinkEngine.applyAutoWikilink(input, entityTypes);
+                if (loggedStep) {
+                    loggedStep.input = {
+                        text: input,
+                        entityTypes: entityTypes.map(({ files, ...config }) => ({
+                            ...config, filePaths: files.map((f) => f.path),
+                        })),
+                    };
+                }
+                return await this.autoWikilinkEngine.applyAutoWikilink(input, entityTypes, runLog, loggedStep);
             }
 
             case "add_headers": {
@@ -237,15 +293,22 @@ export class PipelineEngine {
                     systemPrompt.trimEnd() +
                     "\n\nEach paragraph in the text is prefixed with its index in brackets, e.g. [0], [1]. Use these indices for before_paragraph.";
 
-                const result = await this.utilsEngine.callOpenAIStructured({
+                const headerInput = {
                     systemPrompt: fullSystemPrompt,
                     userPrompt: numberedText,
                     model: step.model.name,
                     temperature: step.model.temperature,
+                };
+                if (loggedStep) loggedStep.input = { text, ...headerInput };
+                const result = await this.utilsEngine.callOpenAIStructured({
+                    ...headerInput,
                     schemaName: "add_headers",
                     schema,
+                    record: recorderFor(loggedStep),
+                    purpose: "add_headers",
                 });
 
+                if (loggedStep) loggedStep.details = { ...loggedStep.details, headers: result.headers };
                 return this.insertHeaders(paragraphs, result.headers);
             }
 
