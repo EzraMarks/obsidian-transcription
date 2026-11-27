@@ -10,6 +10,8 @@ tests/
   runLog.test.ts               Offline: RunLog file lifecycle, note saving, decision classes
   runLogLifecycle.test.ts      Offline: pipeline pause/resume → one log, same note (fetch stubbed)
   readRunLogs.test.ts          Offline: run-log reader (notes first, summaries, step extraction)
+  unclearAudioDetector.test.ts Offline: transcript disagreement detection (synthetic text)
+  unclearAudioReview.test.ts   Offline: opt-in check, parallel calls, fallbacks, cancellation, automatic markers, wording check, summary line
   helpers/                     Shared offline test helpers
   README.md                    This file
 

@@ -3,6 +3,11 @@ steps:
       type: audio_transcription
       description: Transcribe an audio file into text
       file: "{{ input_file }}"
+      # Optional, off by default. Sends each recording a second time (whisper-1 again, an extra
+      # paid call). Passages the two passes can't agree on become "(not transcribed m:ss–m:ss)"
+      # markers before cleanup; no dialog. Includes a wording check (one small OpenAI request
+      # with short snippets, never the whole entry) unless unclear_audio_semantic_check: false.
+      # unclear_audio_review: true
 
     - name: journal_cleanup
       type: llm

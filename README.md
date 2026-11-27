@@ -123,6 +123,43 @@ This will scan your `Tags/` and `General/Projects/` folders and convert recogniz
 
 This step makes use of both the "aliases" frontmatter property, as well as the "misspellings" frontmatter property. Populating the "misspellings" list in frontmatter is a great way to improve accuracy for linking to entities that are often misspelled with automatic transcription, such as people's names.
 
+### Optional: Check Unclear Audio
+
+Off by default. To turn it on, add `unclear_audio_review: true` to an `audio_transcription` step. Pipelines without it work exactly as before. In the reference pipeline (`referenceConfiguration/journalTranscription.yaml`), the line is already there, commented out.
+
+```yaml
+steps:
+    - name: transcription
+      type: audio_transcription
+      description: Transcribe an audio file into text
+      file: "{{ input_file }}"
+      unclear_audio_review: true # extra paid calls per recording
+      # unclear_audio_semantic_check: false  # optional: turn off the wording check
+```
+
+**Cost:** each recording is uploaded twice with your OpenAI key, both times to `whisper-1`. The first request is the usual timestamped transcript and stays the journal text. The second is a comparison pass at a small fixed temperature (0.2, provisional), billed as a second Whisper call. Both run in parallel from one read of the file, so the step waits for whichever finishes last. The second transcription never goes into the note or the run log. When there are small flags, the wording check adds one small OpenAI text request per recording.
+
+Two passes of the same model share its habits, so words both passes invent agree with each other and are not flagged. No flag means no disagreement was found, not that the audio was clear.
+
+There is no unclear-audio dialog: nothing to listen to or decide. Where the two transcriptions disagree in a sustained way, the check settles what it can and marks the rest:
+
+- Spelling, punctuation, filler words and single-word differences don't count as disagreements.
+- The **wording check** (below) clears disagreements that carry the same content, such as a time written two ways (`1.30am` vs `1:30 a.m.`), a filler phrase only one transcription kept, or a clause one pass repeated. Whisper's text is kept there.
+- Every other disagreement is replaced in the transcript by a marker such as `(not transcribed 5:00–5:09)`, before cleanup or any later step runs. No model chooses between the two wordings: without the audio, that would only be a guess. The marker means the recognizers could not agree; the words may still be recoverable from the recording. Text between flagged passages is never changed.
+- Where the second pass is itself unreliable, it can't confirm or contradict anything, so that stretch is left as Whisper wrote it and reported as not checked. That covers a repetition loop (by Whisper's own compression test) and an apparent early stop (a long stretch at the end with almost nothing from it, and its own timestamps don't reach it). This describes the symptom, not a known cause.
+
+One short line summarizes each recording, for example `rec.m4a: 39 s of 2:37 not transcribed (25%), 8 passages.`, so noisy microphones or backgrounds are easy to notice over time. It appears at the top of the link review (`auto_wikilink`) if that opens. Otherwise it is a notice when the transcription finishes. Recordings with nothing to report show nothing. It is carried along if the link review is paused and resumed. The run log keeps the counts (seconds, passages, unchecked seconds) and no text.
+
+Later steps see a tag such as `<audio-gap id="1-qzxkt" />`. Prompts that rewrite text containing these tags instruct the model to copy them exactly, so a cleanup prompt can't rewrite the times or build on the replaced words. The real marker is put back in the final text. If a later step loses the tag, the marker is added at the end of the entry with its time range, and a notice says so.
+
+#### Wording check
+
+On by default whenever `unclear_audio_review` is on; set `unclear_audio_semantic_check: false` to turn it off. With it off, every flagged disagreement becomes a marker, including formatting-only ones. It only ever clears flags: detection is unchanged, and it never adds a marker.
+
+Small flags (up to 6 words a side and 8 seconds) are eligible. So is a flag where Whisper's wording is that short but the second pass has up to 28 words (200 characters), for example where it may restate nearby speech. Those are sent with up to 16 surrounding words a side (160 characters), so the check can see whether the extra wording adds anything new. A long wording only in Whisper's transcript is never eligible. Eligible flags go in one OpenAI Responses request per recording (model `gpt-6-luna`, low reasoning effort, `store: false`, strict JSON schema output, at most 20 items, 20-second timeout). Each item sends a short excerpt of each transcription: its wording at the flag and up to 8 of its own surrounding words a side (located by the alignment), never the whole entry. The request only asks whether the two excerpts differ in content, with three answers: no content difference, different, or inconclusive. It never picks or writes wording, and Whisper's wording stays in the journal. Wordings over 80 characters are never sent, and context is capped at 80 characters per side. A flag is cleared only on exactly one `no_content_difference` answer for it. A flag judged `different` or `inconclusive` becomes a marker. A flag with no usable verdict keeps Whisper's text and is counted in the summary line as "could not be checked": a failed check says nothing about the audio. No usable verdict means a missing, repeated or invalid answer, a refusal, an incomplete or malformed reply, an error or a timeout. If the request itself failed, the line also says "wording check unavailable". Larger disagreements are always marked without a request. If there are no small flags, no request is made. The run log records counts only.
+
+If the second transcription fails or comes back empty, Whisper returns no usable timestamps, or the comparison itself fails, the Whisper transcript is used unchanged and the summary line says it wasn't checked. When the two transcriptions agree, nothing is marked. That means no disagreement was found, not that the audio is guaranteed clear.
+
 ## License
 
 This project is released under the MIT License. See [LICENSE](LICENSE) for details.

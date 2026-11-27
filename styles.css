@@ -384,3 +384,13 @@ button.transcription-feedback.has-feedback {
     color: var(--text-muted);
     font-size: var(--font-ui-small);
 }
+
+/* Unclear-audio summary in the entity review: one quiet line, nothing to act on. */
+.resolve-entity-audio-note {
+    color: var(--text-muted);
+    font-size: var(--font-ui-small);
+    padding: var(--size-4-1) var(--size-4-2);
+    margin-bottom: var(--size-4-2);
+    border-left: 2px solid var(--text-warning);
+    overflow-wrap: anywhere;
+}

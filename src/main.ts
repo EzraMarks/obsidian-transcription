@@ -211,6 +211,8 @@ export default class Transcription extends Plugin {
                     selections: error.selections,
                     fileTypeTags: error.fileTypeTags ?? {},
                     scopedContext: error.scopedContext ?? {},
+                    audioMarkers: error.audioMarkers,
+                    audioNotes: error.audioNotes,
                     suspendedAt: Date.now(),
                     runLog,
                 });
@@ -397,7 +399,6 @@ export default class Transcription extends Plugin {
             new Notice(`Cannot resume: parent file not found (${state.parentFilePath})`);
             return;
         }
-
         // Remove from suspended list — will be re-added if the user suspends again
         this.suspendedPipelines = this.suspendedPipelines.filter((s) => s !== state);
 
@@ -429,6 +430,8 @@ export default class Transcription extends Plugin {
                     selections: error.selections,
                     fileTypeTags: error.fileTypeTags ?? state.fileTypeTags,
                     scopedContext: error.scopedContext ?? state.scopedContext,
+                    audioMarkers: error.audioMarkers ?? state.audioMarkers,
+                    audioNotes: error.audioNotes ?? state.audioNotes,
                     autoWikilinkStepName: error.stepName ?? state.autoWikilinkStepName,
                     suspendedAt: Date.now(),
                 });

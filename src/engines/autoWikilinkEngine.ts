@@ -146,6 +146,15 @@ export interface SuspendedSelection {
 
 export type BatchReviewLabel = () => string;
 
+/**
+ * The unclear-audio summary shown at the top of the entity review. The review sets `shown` when it
+ * renders, so the pipeline knows not to repeat it as a notice.
+ */
+export interface AudioNotice {
+    text: string;
+    shown: boolean;
+}
+
 export interface SuspendedPipelineState {
     runLog?: RunLog;
     parentFilePath: string;
@@ -157,12 +166,18 @@ export interface SuspendedPipelineState {
     selections: SuspendedSelection[];
     fileTypeTags: Record<string, string[]>;
     scopedContext: Record<string, string>;
+    /** Gap-marker placeholders from the unclear-audio check, restored in the final text. */
+    audioMarkers?: Record<string, string>;
+    /** Unclear-audio summary lines, shown again when the review is resumed. */
+    audioNotes?: string[];
     suspendedAt: number;
 }
 
 export class UserSuspendedError extends Error {
     /** Attached by pipelineEngine.runPipeline when it catches this error */
     scopedContext?: Record<string, string>;
+    audioMarkers?: Record<string, string>;
+    audioNotes?: string[];
     stepName?: string;
     fileTypeTags?: Record<string, string[]>;
 
@@ -265,7 +280,7 @@ export class AutoWikilinkEngine {
     private static readonly SEMANTIC_MAX_BATCHES = 2;
 
     /** Main entry point: applies auto-wikilinks to the given text */
-    async applyAutoWikilink(input: string, entityTypes: EntityTypeConfig[], runLog?: RunLog, loggedStep?: StepLog, signal?: AbortSignal, batchReviewLabel?: BatchReviewLabel): Promise<string> {
+    async applyAutoWikilink(input: string, entityTypes: EntityTypeConfig[], runLog?: RunLog, loggedStep?: StepLog, signal?: AbortSignal, batchReviewLabel?: BatchReviewLabel, audioNotice?: AudioNotice): Promise<string> {
         const record = recorderFor(loggedStep);
 
         // Tag all entity types in one LLM call
@@ -381,7 +396,7 @@ export class AutoWikilinkEngine {
         }
         await runLog?.save();
         const finalSelections = await this.reviews.run(() => this.logReview(loggedStep, () => this.openResolveModal(
-            selections, allEnrichedFiles, fileTypeTags, taggedText, runLog, signal, batchReviewLabel,
+            selections, allEnrichedFiles, fileTypeTags, taggedText, runLog, signal, batchReviewLabel, audioNotice,
         )));
 
         // Persist any new transcription spellings as misspellings on the target files
@@ -397,7 +412,7 @@ export class AutoWikilinkEngine {
      * Re-open the wikilink dialog from a saved suspended state, with fresh vault data.
      * Returns the final linked text, or throws UserCancelledError / UserSuspendedError.
      */
-    async resumeAutoWikilink(state: SuspendedPipelineState, loggedStep?: StepLog, signal?: AbortSignal): Promise<string> {
+    async resumeAutoWikilink(state: SuspendedPipelineState, loggedStep?: StepLog, signal?: AbortSignal, audioNotice?: AudioNotice): Promise<string> {
         // Rebuild allEnrichedFiles from live vault so newly-created notes appear
         const allEnrichedFiles = this.app.vault
             .getMarkdownFiles()
@@ -439,7 +454,7 @@ export class AutoWikilinkEngine {
         });
 
         const finalSelections = await this.reviews.run(() => this.logReview(loggedStep, () => this.openResolveModal(
-            selections, allEnrichedFiles, fileTypeTags, state.taggedText, state.runLog, signal, state.batchReviewLabel,
+            selections, allEnrichedFiles, fileTypeTags, state.taggedText, state.runLog, signal, state.batchReviewLabel, audioNotice,
         )));
 
         await this.updateMisspellingsFromSelections(finalSelections);
@@ -480,6 +495,7 @@ export class AutoWikilinkEngine {
         runLog?: RunLog,
         signal?: AbortSignal,
         batchReviewLabel?: BatchReviewLabel,
+        audioNotice?: AudioNotice,
     ): Promise<EntityFileSelection[]> {
         if (signal?.aborted) throw new UserCancelledError();
         // Nothing to review: the modal would close without resolving and hang the pipeline.
@@ -498,6 +514,7 @@ export class AutoWikilinkEngine {
                 (s) => { suspendedSelections = s; resolve(null); },
                 note,
                 batchReviewLabel?.(),
+                audioNotice,
             ).open();
         });
 

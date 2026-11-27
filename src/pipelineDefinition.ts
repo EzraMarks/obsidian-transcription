@@ -18,6 +18,19 @@ export type PipelineStep =
 export interface AudioTranscriptionPipelineStep extends BasePipelineStep {
     type: "audio_transcription";
     file: string;
+    /**
+     * Opt-in (the name is kept for existing pipelines; there is no review dialog). Also runs an
+     * independent second transcription (an extra paid call on the same key). Passages where the
+     * two disagree in content become `(not transcribed …)` markers before any later step, and a
+     * one-line summary is shown in the entity review, or as a notice if there is none.
+     */
+    unclear_audio_review?: boolean;
+    /**
+     * With `unclear_audio_review`, on unless set to false. A filter on the detector's flags: small
+     * ones (short snippets with a few words of context, never the whole entry) go in one OpenAI
+     * Responses request per recording, and those judged to carry the same content keep Whisper's text.
+     */
+    unclear_audio_semantic_check?: boolean;
 }
 
 export interface LlmPipelineStep extends BasePipelineStep {

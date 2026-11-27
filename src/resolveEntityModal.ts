@@ -1,6 +1,6 @@
 import { App, Modal, Notice, TFile, FuzzySuggestModal, TextComponent, FuzzyMatch, Menu, setIcon } from "obsidian";
 import { SelectionConfidence } from "./engines/selectionConfidence";
-import type { EntityFileSelection, LinkDisplayChoice } from "./engines/autoWikilinkEngine";
+import type { AudioNotice, EntityFileSelection, LinkDisplayChoice } from "./engines/autoWikilinkEngine";
 import { tryCorrectSpelling } from "./engines/autoWikilinkEngine";
 import { EnrichedFile, UtilsEngine } from "./engines/utilsEngine";
 import type { SuspendedSelection } from "./engines/autoWikilinkEngine";
@@ -54,6 +54,8 @@ export class ResolveEntityModal extends Modal {
         onSuspend?: (s: SuspendedSelection[]) => void,
         private readonly runNote?: { value: string },
         private readonly batchReviewLabel?: string,
+        /** Unclear-audio summary for this recording, shown as one quiet line above the entities. */
+        private readonly audioNotice?: AudioNotice,
     ) {
         super(app);
         this.modalEl.addClass("resolve-entity-modal");
@@ -138,6 +140,14 @@ export class ResolveEntityModal extends Modal {
 
         const form = contentEl.createEl("form");
         form.addClass("resolve-entity-form");
+
+        if (this.audioNotice) {
+            // Informational only: the markers are already in the transcript; nothing to decide here.
+            for (const line of this.audioNotice.text.split("\n")) {
+                form.createDiv({ cls: "resolve-entity-audio-note", text: line, attr: { role: "note" } });
+            }
+            this.audioNotice.shown = true;
+        }
 
         const scrollContainer = form.createDiv("resolve-entity-scroll");
 

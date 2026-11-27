@@ -12,7 +12,7 @@
         "get_types": "npx openapi-typescript https://api.swiftink.io/openapi.json --output src/types/swiftink.d.ts",
         "iterate-header-prompt": "node scripts/iterate-header-prompt.mjs",
         "test": "vitest run",
-        "test:offline": "vitest run tests/runLog.test.ts tests/runLogLifecycle.test.ts tests/readRunLogs.test.ts"
+        "test:offline": "vitest run tests/runLog.test.ts tests/runLogLifecycle.test.ts tests/readRunLogs.test.ts tests/unclearAudioDetector.test.ts tests/unclearAudioReview.test.ts"
     },
     "keywords": [
         "audio transcription",
