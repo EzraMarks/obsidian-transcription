@@ -21,7 +21,7 @@ export interface AudioTranscriptionPipelineStep extends BasePipelineStep {
     /**
      * Opt-in (the name is kept for existing pipelines; there is no review dialog). Also runs an
      * independent second transcription (an extra paid call on the same key). Passages where the
-     * two disagree in content become `(not transcribed …)` markers before any later step, and a
+     * two disagree in content become `(inaudible …)` markers before any later step, and a
      * one-line summary is shown in the entity review, or as a notice if there is none.
      */
     unclear_audio_review?: boolean;

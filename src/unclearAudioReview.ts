@@ -4,7 +4,7 @@
  *
  * Later steps (cleanup, headers, linking) see an opaque placeholder such as `<audio-gap id="1-qzxkt" />`.
  * It has no times for a cleanup prompt to reformat, no guess to build on, and a per-run code that
- * dictated words cannot produce. The final text gets the real marker back: `(not transcribed 5:00–5:09)`.
+ * dictated words cannot produce. The final text gets the real marker back: `(inaudible 5:00–5:09)`.
  * A marker a later step lost is still written, at the end, with its own time range.
  */
 import type { UnclearSpan } from "./engines/unclearAudioDetector";
@@ -12,20 +12,16 @@ import type { UnclearSpan } from "./engines/unclearAudioDetector";
 /**
  * - `keep`: leave the transcript as it is.
  * - `edit`: replace the flagged words with other text.
- * - `not_transcribed`: the recognizers could not agree; the words may still be recoverable from the recording.
- * - `inaudible`: judged unrecoverable.
- * The pipeline itself only ever writes `not_transcribed`; the others remain for direct use and tests.
+ * - `inaudible`: the transcription passes could not establish reliable wording.
  */
 export type AudioDecision =
     | { action: "keep" }
     | { action: "edit"; text: string }
-    | { action: "not_transcribed" }
     | { action: "inaudible" };
 
 /** Canonical placeholder → final marker text. Kept in memory with a paused run. */
 export type AudioMarkers = Record<string, string>;
 
-const MARKER_LABEL = { not_transcribed: "not transcribed", inaudible: "inaudible" } as const;
 const NONCE_LETTERS = "bcdfghjklmnpqrstvwxz";
 
 const placeholder = (n: number | string, nonce: string) => `<audio-gap id="${n}-${nonce.toLowerCase()}" />`;
@@ -141,7 +137,7 @@ export function audioNotice(summary: AudioCheckSummary): string | undefined {
     const parts: string[] = [];
     if (passages) {
         const share = duration > 0 ? ` (${Math.max(1, Math.round((100 * summary.seconds) / duration))}%)` : "";
-        parts.push(`${seconds(summary.seconds)} of ${formatClock(duration)} not transcribed${share}, ${passages} passage${passages === 1 ? "" : "s"}`);
+        parts.push(`${seconds(summary.seconds)} of ${formatClock(duration)} inaudible${share}, ${passages} passage${passages === 1 ? "" : "s"}`);
     }
     if (uncheckedSeconds > 0) parts.push(`${seconds(uncheckedSeconds)} could not be checked`);
     if (incompleteFrom !== undefined) parts.push(`not checked after ${formatClock(incompleteFrom)}`);
@@ -176,7 +172,7 @@ export function applyAudioDecisions(
             return edited === span.primaryText.trim() ? null : edited;
         }
         const key = placeholder(next++, nonce);
-        created[key] = `(${MARKER_LABEL[decision.action]} ${formatRange(span.startTime, span.endTime)})`;
+        created[key] = `(inaudible ${formatRange(span.startTime, span.endTime)})`;
         return key;
     });
 

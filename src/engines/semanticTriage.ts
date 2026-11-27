@@ -6,7 +6,7 @@
  * wording is right. A flag is dropped (Whisper's text kept) only on a single, valid
  * `no_content_difference` verdict. Anything else (different, inconclusive, missing, duplicate,
  * refusal, incomplete or malformed reply, error, timeout) keeps the flag, which then becomes a
- * `(not transcribed …)` marker rather than an unconfirmed guess.
+ * `(inaudible …)` marker rather than an unconfirmed guess.
  *
  * Privacy: only bounded excerpts are sent: each pass's wording at the flag with a few of its own
  * surrounding words (offsets from the alignment). Never the whole note or audio. `store: false`.

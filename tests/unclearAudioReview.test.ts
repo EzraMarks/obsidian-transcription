@@ -45,7 +45,7 @@ const SEGMENTS = [
 const PRIMARY = SEGMENTS.map((s) => s.text).join("").trim();
 const VERBOSE = { text: PRIMARY, segments: SEGMENTS };
 const SECOND = PRIMARY.replace("garden plans for next spring", "guard and planks for the sprint");
-const MARKED = /the \(not transcribed 0:07–0:10\) Later/;
+const MARKED = /the \(inaudible 0:07–0:10\) Later/;
 
 /** Review on, wording check off: the tests that are not about the wording check make no Responses call. */
 const ON = "    unclear_audio_review: true\n    unclear_audio_semantic_check: false\n";
@@ -243,7 +243,7 @@ describe("automatic markers", () => {
         await answer(VERBOSE, { text: SECOND });
         const output = await result;
         expect(output).not.toContain("<audio-gap");
-        expect(output).toContain("(not transcribed 0:07–0:10)");
+        expect(output).toContain("(inaudible 0:07–0:10)");
         await runLog.save();
         const saved = JSON.parse([...memory.files.values()][0]);
         const counts = { missing: 1, reformatted: 0, duplicated: 0, unrecognized: 1 };
@@ -263,7 +263,7 @@ describe("automatic markers", () => {
         expect(chatInstructions).toEqual([expect.stringContaining("Copy every <audio-gap ... /> tag exactly as written.")]);
         expect(output).toMatch(MARKED);
         expect(output).not.toMatch(/garden|guard/);
-        expect(notices(notify)).toEqual(["rec.m4a: 3 s of 0:15 not transcribed (20%), 1 passage."]);
+        expect(notices(notify)).toEqual(["rec.m4a: 3 s of 0:15 inaudible (20%), 1 passage."]);
         await runLog.save();
         const saved = [...memory.files.values()].join("\n");
         expect(JSON.parse(saved).steps[0].details.unclearAudio).toEqual({
@@ -277,7 +277,7 @@ describe("automatic markers", () => {
         const { run } = env(pipeline(ON, ""));
         const result = run();
         await answer(VERBOSE, { text: SECOND });
-        expect(await result).toMatch(/^I walked .* the \(not transcribed 0:07–0:10\) Later .*trip\.$/);
+        expect(await result).toMatch(/^I walked .* the \(inaudible 0:07–0:10\) Later .*trip\.$/);
     });
 
     it("leaves agreeing transcripts exactly as returned, with nothing to report", async () => {
@@ -293,8 +293,8 @@ describe("automatic markers", () => {
         const { run, notify } = env(pipeline(ON, ""));
         const result = run();
         await answer(VERBOSE, { text: "Quarterly earnings guidance improved across every regional segment." });
-        expect(await result).toBe("(not transcribed 0:00–0:15)");
-        expect(notices(notify)).toEqual(["rec.m4a: 15 s of 0:15 not transcribed (100%), 1 passage."]);
+        expect(await result).toBe("(inaudible 0:00–0:15)");
+        expect(notices(notify)).toEqual(["rec.m4a: 15 s of 0:15 inaudible (100%), 1 passage."]);
     });
 
     it("leaves a disagreement unmarked, and says it could not be checked, where the second pass was degenerate", async () => {
@@ -325,7 +325,7 @@ describe("automatic markers", () => {
         const result = run();
         await answer(VERBOSE, { text: SECOND });
         expect(await result).toMatch(MARKED);
-        expect(shownText).toBe("rec.m4a: 3 s of 0:15 not transcribed (20%), 1 passage.");
+        expect(shownText).toBe("rec.m4a: 3 s of 0:15 inaudible (20%), 1 passage.");
         expect(notify).not.toHaveBeenCalled();
     });
 
@@ -335,7 +335,7 @@ describe("automatic markers", () => {
         const result = run();
         await answer(VERBOSE, { text: SECOND });
         expect(await result).toMatch(MARKED);
-        expect(notices(notify)).toEqual(["rec.m4a: 3 s of 0:15 not transcribed (20%), 1 passage."]);
+        expect(notices(notify)).toEqual(["rec.m4a: 3 s of 0:15 inaudible (20%), 1 passage."]);
     });
 
     it("carries markers and the summary through an entity pause, and shows it again on resume without re-uploading", async () => {
@@ -350,7 +350,7 @@ describe("automatic markers", () => {
         const paused = await result.catch((e) => e);
         expect(paused).toBeInstanceOf(UserSuspendedError);
         expect(Object.keys(paused.audioMarkers)).toEqual([expect.stringMatching(/^<audio-gap id="1-[a-z]{5}" \/>$/)]);
-        expect(paused.audioNotes).toEqual(["rec.m4a: 3 s of 0:15 not transcribed (20%), 1 passage."]);
+        expect(paused.audioNotes).toEqual(["rec.m4a: 3 s of 0:15 inaudible (20%), 1 passage."]);
 
         let resumedNotice: any;
         vi.spyOn(linker, "resumeAutoWikilink").mockImplementation(async (state: any, _step: any, _signal: any, notice: any) => {
@@ -364,7 +364,7 @@ describe("automatic markers", () => {
             audioMarkers: paused.audioMarkers, audioNotes: paused.audioNotes, suspendedAt: 0,
         });
         expect(resumedNotice.text).toBe(paused.audioNotes[0]);
-        expect(resumed).toMatch(/^Linked: Clean: .*the \(not transcribed 0:07–0:10\) Later/);
+        expect(resumed).toMatch(/^Linked: Clean: .*the \(inaudible 0:07–0:10\) Later/);
         expect(audioCalls).toHaveLength(2);
         expect(notify).not.toHaveBeenCalled();
     });
@@ -404,9 +404,9 @@ describe("coverage", () => {
         const early = "I walked down to the harbour with Marta and we watched the grey cargo boat come in slowly. Afterwards we bought bread";
         await answer({ text: LONG_TEXT, segments: LONG }, { text: early });
         const output = await result;
-        expect(output).toMatch(/watched the \(not transcribed 0:\d\d–0:\d\d\) come in slowly\. Afterwards/);
+        expect(output).toMatch(/watched the \(inaudible 0:\d\d–0:\d\d\) come in slowly\. Afterwards/);
         expect(output).toContain("Then I cooked a big pot of soup and read on the porch until it got dark outside.");
-        expect(notices(notify)).toEqual([expect.stringMatching(/^rec\.m4a: \d s of 1:20 not transcribed \(\d%\), 1 passage; not checked after 0:2\d\.$/)]);
+        expect(notices(notify)).toEqual([expect.stringMatching(/^rec\.m4a: \d s of 1:20 inaudible \(\d%\), 1 passage; not checked after 0:2\d\.$/)]);
         await runLog.save();
         const details = JSON.parse([...memory.files.values()].join("\n")).steps[0].details.unclearAudio;
         expect(details.incompleteFrom).toBeGreaterThan(20);
@@ -455,7 +455,7 @@ describe("wording check (Responses)", () => {
     });
     // d1: 1.30am, vs 1:30 a.m. (formatting), d2: one-sided filler, d3: cabin trip vs garage sale (meaning).
     const verdicts = (...v: string[]) => reply(v.map((verdict, i) => ({ id: `d${i + 1}`, verdict })));
-    const markerCount = (text: string) => (text.match(/\(not transcribed /g) ?? []).length;
+    const markerCount = (text: string) => (text.match(/\(inaudible /g) ?? []).length;
 
     async function semanticRun(body: unknown, status = 200, runLog?: RunLog, alt = ALT, verbose = VERB) {
         const { run, notify } = env(pipeline(SEM, ""));
@@ -470,9 +470,9 @@ describe("wording check (Responses)", () => {
 
     it("is on by default, sends one bounded uncached strict-schema request, and keeps Whisper's text only where content matches", async () => {
         const { output, request, notes } = await semanticRun(verdicts("no_content_difference", "no_content_difference", "different"));
-        expect(output).toMatch(/^I woke at 1\.30am, and walked down to the harbour\. We talked .* about the \(not transcribed 0:1\d–0:15\)$/);
+        expect(output).toMatch(/^I woke at 1\.30am, and walked down to the harbour\. We talked .* about the \(inaudible 0:1\d–0:15\)$/);
         expect(markerCount(output)).toBe(1);
-        expect(notes).toEqual([expect.stringMatching(/^rec\.m4a: \d s of 0:15 not transcribed \(\d+%\), 1 passage\.$/)]);
+        expect(notes).toEqual([expect.stringMatching(/^rec\.m4a: \d s of 0:15 inaudible \(\d+%\), 1 passage\.$/)]);
         expect(request).toMatchObject({ model: "gpt-6-luna", reasoning: { effort: "low" }, store: false });
         const format = request.text.format;
         expect(format).toMatchObject({ type: "json_schema", strict: true });
@@ -624,9 +624,9 @@ describe("summary line", () => {
     });
 
     it("reports seconds, share and passages, plus anything left unchecked, in one short line", () => {
-        expect(audioNotice({ ...base, passages: 8, seconds: 39 })).toBe("rec.m4a: 39 s of 2:37 not transcribed (25%), 8 passages.");
+        expect(audioNotice({ ...base, passages: 8, seconds: 39 })).toBe("rec.m4a: 39 s of 2:37 inaudible (25%), 8 passages.");
         expect(audioNotice({ ...base, passages: 1, seconds: 75, uncheckedSeconds: 4, incompleteFrom: 98.4, wordingCheckFailed: true }))
-            .toBe("rec.m4a: 1:15 of 2:37 not transcribed (48%), 1 passage; 4 s could not be checked; not checked after 1:38; wording check unavailable.");
+            .toBe("rec.m4a: 1:15 of 2:37 inaudible (48%), 1 passage; 4 s could not be checked; not checked after 1:38; wording check unavailable.");
         expect(audioNotice({ ...base, incompleteFrom: 98 })).toBe("rec.m4a: not checked after 1:38.");
         expect(audioNotice({ ...base, skipped: "no timestamps" })).toBe("rec.m4a: not checked for unclear audio (no timestamps).");
     });
@@ -645,9 +645,9 @@ describe("text application", () => {
     it("changes only flagged ranges and tells the two gap markers apart", () => {
         const markers = {};
         const spans = [span(4, 13, "two three"), span(14, 14, ""), span(19, 27, "five six", 600, 610.2)];
-        const out = applyAudioDecisions(TEXT, spans, [{ action: "not_transcribed" }, { action: "edit", text: "and a half " }, { action: "inaudible" }], markers, "qzxkt");
+        const out = applyAudioDecisions(TEXT, spans, [{ action: "inaudible" }, { action: "edit", text: "and a half " }, { action: "inaudible" }], markers, "qzxkt");
         expect(out).toBe('one <audio-gap id="1-qzxkt" /> and a half four <audio-gap id="2-qzxkt" />');
-        expect(restoreAudioMarkers(out, markers)).toEqual({ text: "one (not transcribed 5:00–5:09) and a half four (inaudible 10:00–10:11)", missing: 0 });
+        expect(restoreAudioMarkers(out, markers)).toEqual({ text: "one (inaudible 5:00–5:09) and a half four (inaudible 10:00–10:11)", missing: 0 });
     });
 
     it("keeps text by default, drops a cleared guess cleanly, and refuses ranges that do not match", () => {
@@ -662,19 +662,19 @@ describe("text application", () => {
 
     it("restores common renderings, removes duplicates and unknown gap tags, and keeps dictated words", () => {
         const markers = {};
-        applyAudioDecisions(TEXT, [span(4, 13, "two three"), span(19, 27, "five six", 600, 610)], [{ action: "inaudible" }, { action: "not_transcribed" }], markers, "qzxkt");
+        applyAudioDecisions(TEXT, [span(4, 13, "two three"), span(19, 27, "five six", 600, 610)], [{ action: "inaudible" }, { action: "inaudible" }], markers, "qzxkt");
         const rendered = 'A <AUDIO-GAP ID = "1-QZXKT"/> b `&lt;audio-gap id=&quot;2-qzxkt&quot; /&gt;` c <audio-gap id="1-qzxkt" /> d <audio-gap id="1-bbbbb" /> e [inaudible #1] f';
         expect(restoreAudioMarkers(rendered, markers)).toEqual({
-            text: 'A (inaudible 5:00–5:09) b (not transcribed 10:00–10:10) c d e [inaudible #1] f',
+            text: 'A (inaudible 5:00–5:09) b (inaudible 10:00–10:10) c d e [inaudible #1] f',
             missing: 0,
         });
     });
 
     it("strips a damaged tag and writes its marker with the original times", () => {
         const markers = {};
-        applyAudioDecisions(TEXT, [span(4, 13, "two three"), span(19, 27, "five six", 600, 610)], [{ action: "inaudible" }, { action: "not_transcribed" }], markers, "qzxkt");
+        applyAudioDecisions(TEXT, [span(4, 13, "two three"), span(19, 27, "five six", 600, 610)], [{ action: "inaudible" }, { action: "inaudible" }], markers, "qzxkt");
         expect(restoreAudioMarkers('Cleaned: one <audio-gap id="1-qzxkt" /> four.\n', markers)).toEqual({
-            text: "Cleaned: one (inaudible 5:00–5:09) four.\n\nUnclear audio (position lost in processing): (not transcribed 10:00–10:10)",
+            text: "Cleaned: one (inaudible 5:00–5:09) four.\n\nUnclear audio (position lost in processing): (inaudible 10:00–10:10)",
             missing: 1,
         });
         expect(formatRange(3725.4, 3725.6)).toBe("1:02:05–1:02:06");

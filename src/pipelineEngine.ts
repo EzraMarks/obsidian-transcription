@@ -432,7 +432,7 @@ export class PipelineEngine {
     /**
      * Opt-in unclear-audio check on raw model output, before any cleanup, with no review of its own.
      * Disagreements the wording check resolves keep Whisper's text. Every other flag becomes a
-     * `(not transcribed …)` marker, so no guessed words reach later steps or the journal. Text between
+     * `(inaudible …)` marker, so no guessed words reach later steps or the journal. Text between
      * flags is never touched. A one-line summary goes to the next review, or a notice at the end.
      */
     private async transcribeChecked(
@@ -473,7 +473,7 @@ export class PipelineEngine {
         let text = result.text;
         if (spans.length) {
             try {
-                text = applyAudioDecisions(result.text, spans, spans.map((): AudioDecision => ({ action: "not_transcribed" })), audio.markers);
+                text = applyAudioDecisions(result.text, spans, spans.map((): AudioDecision => ({ action: "inaudible" })), audio.markers);
             } catch (error) {
                 // Never cost the transcript: keep it whole, and say it was not checked.
                 console.error("Unclear-audio markers could not be placed:", error);
