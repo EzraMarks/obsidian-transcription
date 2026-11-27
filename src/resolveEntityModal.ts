@@ -398,6 +398,7 @@ export class ResolveEntityModal extends Modal {
                     };
                     addName(title, "file-text");
                     if (aliases.length > 0) {
+                        menu.addSeparator();
                         menu.addItem((item) => item.setTitle("Aliases").setIsLabel(true));
                         for (const alias of aliases) addName(alias, "tag");
                     }
