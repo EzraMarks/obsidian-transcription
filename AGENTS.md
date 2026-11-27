@@ -20,8 +20,10 @@ The Obsidian vault root is at `../../..` relative to this plugin directory. Jour
 
 ## Reviewing transcription runs
 
-Read notes and metadata first with `node scripts/read-run-logs.mjs <logs-folder-or-run.json>`.
-Check both the run-level `note` and per-suggestion `steps[].linkDecisions.feedback`.
-Use `--step <name>` with one run file for the full step. Keep raw logs out of Git and external
-services. Use `tests/scratch/` for private fixtures. The [README](README.md#journal-transcription-run-logs)
-describes link decisions and replay data. Use `npm run test:offline` for checks without live calls.
+Start with the handwritten feedback. Use `node scripts/read-run-logs.mjs <logs-folder-or-run.json>` locally.
+Read the run-level `note`, `steps[].linkDecisions.feedback`, and `steps[].pausedReviewFeedback`, including
+comments on accepted or ignored choices. Summarize what the reviewer wanted changed before using
+counts or timing data. Trace each issue to the relevant step with `--step <name>` on a selected run.
+See [the log review guide](README.md#journal-transcription-run-logs) for raw fields and examples.
+Keep raw logs out of Git and external services. Use `tests/scratch/` for private fixtures and
+`npm run test:offline` for checks without live calls.

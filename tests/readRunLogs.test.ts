@@ -82,6 +82,28 @@ describe("summarizeRun (metadata view)", () => {
         ]);
     });
 
+    it("preserves handwritten feedback from completed and paused reviews without repeating it", () => {
+        const run = makeRun();
+        const details = (run.steps[1] as any).details;
+        details.decisions[0].reviewNote = "Accepted, but the display text was off.";
+        const choices = [
+            { entity: { canonicalName: "Sam", type: "person" }, reviewNote: details.decisions[0].reviewNote },
+            { entity: { canonicalName: "Jo", type: "person" }, reviewNote: "Check this match before linking." },
+        ];
+        details.reviewPauses = [{ at: "first", choices }, { at: "second", choices }];
+        const summary = summarizeRun(run, "feedback.json");
+        const links = summary.steps[1];
+        expect(links.linkDecisions.feedback).toEqual([{ entity: "Sam", type: "person", note: details.decisions[0].reviewNote }]);
+        expect(links.pausedReviewFeedback).toEqual([
+            { entity: "Jo", type: "person", note: "Check this match before linking.", at: "first" },
+        ]);
+        expect(sortReports([{ note: "", startedAt: "2026-11-30" }, summary])[0]).toBe(summary);
+        details.decisions = undefined;
+        const paused = summarizeRun(run, "paused.json");
+        expect(paused.steps[1].pausedReviewFeedback).toHaveLength(2);
+        expect(sortReports([{ note: "", startedAt: "2026-11-30" }, paused])[0]).toBe(paused);
+    });
+
     it("does not call an ignored suggestion wrong", () => {
         const { corrections } = summarizeLinkDecisions([
             { entity: "Ana", type: "person", suggestedPath: "People/Ana.md", choice: "ignore", outcome: "left_unlinked" },

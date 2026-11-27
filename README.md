@@ -176,11 +176,31 @@ Logs sync with the vault. They contain journal text, candidate names and paths, 
 and outputs. Audio is referenced by path. The logger does not save credentials or raw provider
 errors. A review paused when Obsidian exits stays marked paused in the log.
 
-Start with the compact report. Read the run-level `note` and each step's `linkDecisions.feedback`
-for the reviewer's explanation. Use `--step` on one file to inspect that step's inputs and outputs.
+**Start with handwritten feedback.** It is the primary evidence for what the reviewer wants improved.
+Run the compact reader locally. It puts any run with written feedback first, including runs whose
+top-level note is empty.
 
     node scripts/read-run-logs.mjs "<vault>/Logs/Journal Transcription"
-    node scripts/read-run-logs.mjs "<run.json>" --step journal_cleanup
+
+1. Read the run-level `note`, each step's `linkDecisions.feedback`, and `pausedReviewFeedback`.
+   Read the comments themselves, including comments on accepted or ignored links. If reading raw
+   JSON, per-suggestion notes are stored in `details.decisions[].reviewNote` (or legacy
+   `details.reviewChoices[]`) and `details.reviewPauses[].choices[].reviewNote`.
+   An empty run note does not tell you whether the reviewer left feedback elsewhere.
+2. For each substantive comment, record the behavior requested and trace it to the earliest relevant
+   step. Use that run's exact step name from the compact report. Compare raw transcription and
+   cleanup for wording changes. For a link, compare the tagged mention, candidate pool, selected
+   suggestion, and final choice to distinguish tagging, lookup, and selection.
+
+       node scripts/read-run-logs.mjs "<run.json>" --step journal_cleanup
+
+3. Use timings, outcome counts, and audio-gap diagnostics to check how often a reported behavior
+   occurs. An ignored match can be intentional. A disagreement between transcription passes does
+   not establish what the audio says. Keep reviewer requests distinct from hypotheses and verified
+   regressions.
+
+The compact report includes private feedback and entity names. The full step view can include
+private transcript and prompt data. Read both locally and share only approved, sanitized excerpts.
 
 Keep raw logs out of Git and sanitize selected fixtures before sharing. Use `tests/scratch/` for
 private local fixtures. Run `npm run test:offline` for the logging and reader tests.

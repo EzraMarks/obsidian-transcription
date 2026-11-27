@@ -4,9 +4,9 @@ import { extractStep, sortReports, summarizeRun, validateRun } from "./lib/runLo
 
 const USAGE = `Usage:
   node scripts/read-run-logs.mjs <run.json | logs-folder>
-      Metadata view: user notes first, step status and timing, and compact link
-      review decisions (generic words tagged as names vs real names linked to the
-      wrong note). Excludes journal text.
+      Feedback-first view: handwritten run notes, completed and paused review
+      feedback, step status and timing, and compact link decisions.
+      Contains private feedback and entity names, but omits full transcripts.
 
   node scripts/read-run-logs.mjs <run.json> --step <name>
       Full step view for ONE explicitly selected run file: replayable input, output,

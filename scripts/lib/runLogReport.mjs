@@ -69,6 +69,29 @@ export function summarizeLinkDecisions(decisions) {
     return feedback.length ? { counts, corrections, feedback } : { counts, corrections };
 }
 
+/** Notes from paused snapshots that aren't already in completed review feedback. */
+function summarizePausedFeedback(pauses, finalFeedback) {
+    const feedbackKey = ({ entity, type, note }) => JSON.stringify([entity, type, note.trim()]);
+    const seen = new Set((finalFeedback ?? []).map(feedbackKey));
+    const feedback = [];
+    for (const pause of pauses ?? []) {
+        for (const choice of pause.choices ?? []) {
+            if (typeof choice.reviewNote !== "string" || !choice.reviewNote.trim()) continue;
+            const entry = {
+                entity: choice.entity?.canonicalName,
+                type: choice.entity?.type,
+                note: choice.reviewNote,
+                at: pause.at,
+            };
+            const key = feedbackKey(entry);
+            if (seen.has(key)) continue;
+            seen.add(key);
+            feedback.push(entry);
+        }
+    }
+    return feedback.length ? feedback : undefined;
+}
+
 /** Metadata view of one run: note first, compact steps, link decision summaries. Excludes journal text. */
 export function summarizeRun(run, file) {
     validateRun(run);
@@ -87,6 +110,7 @@ export function summarizeRun(run, file) {
         events: Array.isArray(run.events) ? run.events.map(e => e.status).join(" → ") : undefined,
         steps: run.steps.map(step => {
             const decisions = decisionsOf(step);
+            const linkDecisions = decisions ? summarizeLinkDecisions(decisions) : undefined;
             return {
                 name: step.name,
                 type: step.type,
@@ -99,16 +123,20 @@ export function summarizeRun(run, file) {
                 modelCalls: Array.isArray(step.modelCalls) ? step.modelCalls.length : undefined,
                 reviewDurationMs: step.details?.reviewDurationMs,
                 reviewPauses: Array.isArray(step.details?.reviewPauses) ? step.details.reviewPauses.length : undefined,
-                linkDecisions: decisions ? summarizeLinkDecisions(decisions) : undefined,
+                linkDecisions,
+                pausedReviewFeedback: summarizePausedFeedback(step.details?.reviewPauses, linkDecisions?.feedback),
             };
         }),
     };
 }
 
-/** Runs with notes first, then newest first. */
+/** Prioritize any handwritten feedback, then newest first. */
 export function sortReports(reports) {
+    const hasFeedback = run => Boolean(run.note?.trim() || run.steps?.some(step =>
+        step.linkDecisions?.feedback?.length || step.pausedReviewFeedback?.length,
+    ));
     return [...reports].sort((a, b) =>
-        Number(Boolean(b.note)) - Number(Boolean(a.note)) ||
+        Number(hasFeedback(b)) - Number(hasFeedback(a)) ||
         String(b.startedAt).localeCompare(String(a.startedAt)));
 }
 
