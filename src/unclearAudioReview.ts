@@ -42,6 +42,51 @@ export function containsAudioGapTag(text: string): boolean {
     return text.search(AUDIO_GAP_TAG) !== -1;
 }
 
+export interface AudioGapChanges {
+    missing: number;
+    reformatted: number;
+    duplicated: number;
+    unrecognized: number;
+}
+
+function inspectAudioGapTags(input: readonly string[], markers: AudioMarkers) {
+    const counts = new Map<string, { total: number; reformatted: number }>();
+    let unrecognized = 0;
+    for (const text of input) {
+        const remaining = text.replace(RENDERED_PLACEHOLDER, (match, _lead, n: string, nonce: string) => {
+            const key = placeholder(Number(n), nonce);
+            if (!(key in markers)) return match;
+            const count = counts.get(key) ?? { total: 0, reformatted: 0 };
+            count.total++;
+            if (match.trim() !== key) count.reformatted++;
+            counts.set(key, count);
+            return "";
+        });
+        unrecognized += Array.from(remaining.matchAll(AUDIO_GAP_TAG)).length;
+    }
+    return { counts, unrecognized };
+}
+
+/** Counts only changes introduced in this output, so an earlier anomaly is not blamed on later steps. */
+export function audioGapChanges(input: readonly string[], output: string, markers: AudioMarkers): AudioGapChanges | undefined {
+    if (!Object.keys(markers).length) return;
+    const before = inspectAudioGapTags(input, markers);
+    const after = inspectAudioGapTags([output], markers);
+    const changes: AudioGapChanges = {
+        missing: 0, reformatted: 0, duplicated: 0,
+        unrecognized: Math.max(0, after.unrecognized - before.unrecognized),
+    };
+    for (const [key, count] of after.counts) {
+        const prior = before.counts.get(key);
+        changes.reformatted += Math.max(0, count.reformatted - (prior?.reformatted ?? 0));
+        changes.duplicated += Math.max(0, count.total - Math.max(1, prior?.total ?? 0));
+    }
+    for (const key of before.counts.keys()) {
+        if (!after.counts.has(key)) changes.missing++;
+    }
+    return Object.values(changes).some(Boolean) ? changes : undefined;
+}
+
 export function newMarkerNonce(): string {
     let nonce = "";
     for (let i = 0; i < 5; i++) nonce += NONCE_LETTERS[Math.floor(Math.random() * NONCE_LETTERS.length)];

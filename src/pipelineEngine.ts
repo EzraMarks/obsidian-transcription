@@ -8,7 +8,7 @@ import {
 import { AudioTranscriptionEngine, CheckUnavailable, VERIFIER } from "./engines/audioTranscriptionEngine";
 import { SEMANTIC_MODEL, triageSmallDifferences } from "./engines/semanticTriage";
 import {
-    applyAudioDecisions, AudioCheckSummary, AudioDecision, AudioMarkers, audioNotice, containsAudioGapTag, markedSeconds, restoreAudioMarkers,
+    applyAudioDecisions, AudioCheckSummary, AudioDecision, AudioMarkers, audioGapChanges, audioNotice, containsAudioGapTag, markedSeconds, restoreAudioMarkers,
 } from "./unclearAudioReview";
 import { PipelineStep, PipelineInputSource, PipelineDefinition, BasePipelineStep } from "./pipelineDefinition";
 import yaml from "yaml";
@@ -84,16 +84,18 @@ export class PipelineEngine {
             throw new Error("No steps in the pipeline produced a result.");
         }
 
-        return this.finishRun(results[lastSuccessfulStepName], audio);
+        return this.finishRun(results[lastSuccessfulStepName], audio, runLog);
     }
 
     /**
      * Final text gets real gap markers back; one a later step lost is appended at the end, not
      * guessed into place. The unclear-audio summary becomes a notice only if no review showed it.
      */
-    private finishRun(text: string, audio: RunAudio): string {
+    private finishRun(text: string, audio: RunAudio, runLog?: RunLog): string {
         if (audio.notes.length && !audio.noticeShown) this.notify(audio.notes.join("\n"), 15 * 1000);
         if (!Object.keys(audio.markers).length) return text;
+        const changes = runLog && audioGapChanges(Object.keys(audio.markers), text, audio.markers);
+        if (changes) runLog.recordAudioGapChanges(changes);
         const restored = restoreAudioMarkers(text, audio.markers);
         if (restored.missing) {
             this.notify(
@@ -119,9 +121,11 @@ export class PipelineEngine {
         const loggedStep = runLog?.getPausedStep();
         const audio: RunAudio = { markers: { ...state.audioMarkers }, notes: [...(state.audioNotes ?? [])], noticeShown: false };
         const notice = this.noticeFor(audio);
-        const linkedText = await this.recordStep(runLog, loggedStep, () =>
-            this.autoWikilinkEngine.resumeAutoWikilink(state, loggedStep, signal, notice),
-        );
+        const linkedText = await this.recordStep(runLog, loggedStep, async () => {
+            const output = await this.autoWikilinkEngine.resumeAutoWikilink(state, loggedStep, signal, notice);
+            this.logAudioGapChanges(loggedStep, "audioGapLinking", [state.taggedText], output, audio);
+            return output;
+        });
         if (notice?.shown) audio.noticeShown = true;
 
         // Re-parse pipeline to get steps after auto_wikilink
@@ -150,7 +154,7 @@ export class PipelineEngine {
             }
         }
 
-        return this.finishRun(lastResult, audio);
+        return this.finishRun(lastResult, audio, runLog);
     }
 
     private async resolveContext(
@@ -237,6 +241,14 @@ export class PipelineEngine {
         }
     }
 
+    private logAudioGapChanges(
+        step: StepLog | undefined, key: string, input: readonly string[], output: string, audio: RunAudio,
+    ): void {
+        if (!step) return;
+        const changes = audioGapChanges(input, output, audio.markers);
+        if (changes) step.details = { ...step.details, [key]: changes };
+    }
+
     private async executeStep(step: PipelineStep, context: Record<string, string>, audio: RunAudio, runLog?: RunLog, loggedStep?: StepLog, signal?: AbortSignal, batchReviewLabel?: BatchReviewLabel): Promise<string | undefined> {
         if (signal?.aborted) throw new UserCancelledError();
         // TODO: Debug the "if" condition - seems to not work properly
@@ -287,7 +299,8 @@ export class PipelineEngine {
                     content: he.decode(nunjucks.renderString(p.content, context)),
                 }));
 
-                if (Object.keys(audio.markers).length && messages.some(({ content }) => containsAudioGapTag(content))) {
+                const input = messages.map(({ content }) => content);
+                if (Object.keys(audio.markers).length && input.some(containsAudioGapTag)) {
                     messages.unshift({
                         role: "system",
                         content: "Copy every <audio-gap ... /> tag exactly as written. Keep each tag in the same place relative to the surrounding text.",
@@ -312,7 +325,9 @@ export class PipelineEngine {
                 });
 
                 const json = await response.json();
-                return json.choices[0].message.content.trim();
+                const output = json.choices[0].message.content.trim();
+                this.logAudioGapChanges(loggedStep, "audioGapChanges", input, output, audio);
+                return output;
             }
 
             case "human": {
@@ -356,8 +371,13 @@ export class PipelineEngine {
                 // The unclear-audio summary rides along with the review the user already does.
                 const notice = this.noticeFor(audio);
                 try {
-                    return await this.autoWikilinkEngine.applyAutoWikilink(input, entityTypes, runLog, loggedStep, signal, batchReviewLabel, notice);
+                    const output = await this.autoWikilinkEngine.applyAutoWikilink(input, entityTypes, runLog, loggedStep, signal, batchReviewLabel, notice);
+                    const tagged = loggedStep?.details?.taggedText;
+                    if (typeof tagged === "string") this.logAudioGapChanges(loggedStep, "audioGapLinking", [tagged], output, audio);
+                    return output;
                 } finally {
+                    const tagged = loggedStep?.details?.taggedText;
+                    if (typeof tagged === "string") this.logAudioGapChanges(loggedStep, "audioGapTagging", [input], tagged, audio);
                     if (notice?.shown) audio.noticeShown = true;
                 }
             }

@@ -1,4 +1,5 @@
 import { normalizePath, Notice, Vault } from "obsidian";
+import type { AudioGapChanges } from "./unclearAudioReview";
 
 export type RunStatus = "running" | "paused" | "completed" | "cancelled" | "discarded" | "failed";
 export type StepStatus = "running" | "paused" | "completed" | "skipped" | "cancelled" | "failed";
@@ -101,6 +102,7 @@ export class RunLog {
             pluginVersion: metadata.pluginVersion,
             pipelinePath: metadata.pipelinePath,
             audioPath: metadata.audioPath,
+            audioGapChanges: undefined as AudioGapChanges | undefined,
             journalWrite: "pending" as "pending" | "completed" | "failed",
             errorType: undefined as string | undefined,
             events: [{ status: "running" as RunStatus, at: startedAt.toISOString() }],
@@ -133,6 +135,10 @@ export class RunLog {
         if (JSON.stringify(definition) !== JSON.stringify(this.record.pipeline)) {
             this.record.pipelineAtResume = definition;
         }
+    }
+
+    recordAudioGapChanges(changes: AudioGapChanges): void {
+        this.record.audioGapChanges = changes;
     }
 
     beginStep(name: string, type: string): StepLog {

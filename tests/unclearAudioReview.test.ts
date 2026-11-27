@@ -74,6 +74,7 @@ let semanticCalls: SemanticCall[];
 const call = (role: Role, from = 0) => audioCalls.slice(from).find((c) => c.role === role)!;
 let chatPrompts: string[];
 let chatInstructions: string[];
+let rewriteCleanup: (content: string) => string;
 let readBinary: ReturnType<typeof vi.fn>;
 
 function env(pipelineText: string) {
@@ -108,13 +109,14 @@ beforeEach(() => {
     semanticCalls = [];
     chatPrompts = [];
     chatInstructions = [];
+    rewriteCleanup = (content) => "Clean: " + content;
     vi.stubGlobal("fetch", vi.fn((url: string, init: any) => {
         if (url === CHAT) {
             const messages = JSON.parse(init.body).messages as { role: string; content: string }[];
             chatInstructions.push(...messages.filter(({ role }) => role === "system").map(({ content }) => content));
             const content = messages.at(-1)!.content;
             chatPrompts.push(content);
-            return Promise.resolve(new Response(JSON.stringify({ choices: [{ message: { content: "Clean: " + content } }] })));
+            return Promise.resolve(new Response(JSON.stringify({ choices: [{ message: { content: rewriteCleanup(content) } }] })));
         }
         const pending = (record: (respond: (body: unknown, status?: number) => void) => void) =>
             new Promise((resolve, reject) => {
@@ -232,6 +234,23 @@ describe("transcription with check", () => {
 });
 
 describe("automatic markers", () => {
+    it("logs a mangled ID at the cleanup step and in the run summary without leaking it into the journal", async () => {
+        rewriteCleanup = (text) => text.replace(/id="1-[a-z]{5}"/, 'id="1-00000"');
+        const memory = memoryAdapter();
+        const runLog = newRunLog(memory);
+        const { run } = env(pipeline(ON));
+        const result = run(undefined, runLog);
+        await answer(VERBOSE, { text: SECOND });
+        const output = await result;
+        expect(output).not.toContain("<audio-gap");
+        expect(output).toContain("(not transcribed 0:07–0:10)");
+        await runLog.save();
+        const saved = JSON.parse([...memory.files.values()][0]);
+        const counts = { missing: 1, reformatted: 0, duplicated: 0, unrecognized: 1 };
+        expect(saved.steps[1].details.audioGapChanges).toEqual(counts);
+        expect(saved.audioGapChanges).toEqual(counts);
+    });
+
     it("marks an unresolved disagreement without any dialog, keeps the guess out of later steps, and reports it once", async () => {
         const memory = memoryAdapter();
         const runLog = newRunLog(memory);

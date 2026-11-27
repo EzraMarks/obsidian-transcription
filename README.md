@@ -150,7 +150,7 @@ There is no unclear-audio dialog: nothing to listen to or decide. Where the two 
 
 One short line summarizes each recording, for example `rec.m4a: 39 s of 2:37 not transcribed (25%), 8 passages.`, so noisy microphones or backgrounds are easy to notice over time. It appears at the top of the link review (`auto_wikilink`) if that opens. Otherwise it is a notice when the transcription finishes. Recordings with nothing to report show nothing. It is carried along if the link review is paused and resumed. The run log keeps the counts (seconds, passages, unchecked seconds) and no text.
 
-Later steps see a tag such as `<audio-gap id="1-qzxkt" />`. Prompts that rewrite text containing these tags instruct the model to copy them exactly, so a cleanup prompt can't rewrite the times or build on the replaced words. The real marker is put back in the final text. If a later step loses the tag, the marker is added at the end of the entry with its time range, and a notice says so.
+Later steps see a tag such as `<audio-gap id="1-qzxkt" />`. Prompts that rewrite text containing these tags instruct the model to copy them exactly, so a cleanup prompt can't rewrite the times or build on the replaced words. The real marker is put back in the final text. If a later step loses the tag, the marker is added at the end of the entry with its time range, and a notice says so. Run log summaries include audio-gap counts when cleanup, entity tagging or linking, or the final output loses, reformats, duplicates, or returns an unrecognized tag. The counts contain no transcript text or tag IDs.
 
 #### Wording check
 
