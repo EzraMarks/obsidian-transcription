@@ -1,6 +1,6 @@
-import { App, Modal, Notice, TFile, FuzzySuggestModal, TextComponent, FuzzyMatch, setIcon } from "obsidian";
+import { App, Modal, Notice, TFile, FuzzySuggestModal, TextComponent, FuzzyMatch, Menu, setIcon } from "obsidian";
 import { SelectionConfidence } from "./engines/selectionConfidence";
-import type { EntityFileSelection } from "./engines/autoWikilinkEngine";
+import type { EntityFileSelection, LinkDisplayChoice } from "./engines/autoWikilinkEngine";
 import { tryCorrectSpelling } from "./engines/autoWikilinkEngine";
 import { EnrichedFile, UtilsEngine } from "./engines/utilsEngine";
 import type { SuspendedSelection } from "./engines/autoWikilinkEngine";
@@ -42,8 +42,7 @@ export class ResolveEntityModal extends Modal {
     private choices: ReviewChoice[] = [];
     /** null = toggle not shown (name already known); true/false = toggle shown + checked state */
     private misspellingToggles: (boolean | null)[] = [];
-    /** User-chosen display name override when phonetic correction fails; null = not set */
-    private displayNameOverrides: (string | null)[] = [];
+    private displayChoices: LinkDisplayChoice[];
 
     constructor(
         app: App,
@@ -54,6 +53,7 @@ export class ResolveEntityModal extends Modal {
         onComplete: (s: EntityFileSelection[] | null) => void,
         onSuspend?: (s: SuspendedSelection[]) => void,
         private readonly runNote?: { value: string },
+        private readonly batchReviewLabel?: string,
     ) {
         super(app);
         this.modalEl.addClass("resolve-entity-modal");
@@ -69,7 +69,7 @@ export class ResolveEntityModal extends Modal {
         // Pre-populate with AI's selections so confirmed matches pass through untouched
         this.selectedFiles = this.selections.map((s) => s.selectedFile?.file ?? null);
         this.newFileComponents = new Array(this.selections.length).fill(null);
-        this.displayNameOverrides = this.selections.map((s) => s.preferredDisplayName ?? null);
+        this.displayChoices = this.selections.map((s) => s.displayChoice ?? { kind: "automatic" });
     }
 
     onOpen(): void {
@@ -119,62 +119,17 @@ export class ResolveEntityModal extends Modal {
                         ? (this.newFileComponents[idx]?.getValue().trim() || undefined)
                         : undefined,
                 addMisspelling: this.misspellingToggles[idx] ?? undefined,
-                preferredDisplayName:
-                    userChoice === "new"
-                        ? (this.newFileAliasComponents[idx]?.getValue().trim() || undefined)
-                        : (this.displayNameOverrides[idx] ?? undefined),
+                displayChoice: userChoice === "link" ? this.displayChoices[idx] : undefined,
+                newFileAlias: userChoice === "new"
+                    ? this.newFileAliasComponents[idx]?.getValue().trim() || undefined
+                    : undefined,
             };
         });
     }
 
     private getFileDisplayNames(file: TFile): string[] {
         const enriched = this.utilsEngine.enrichFile(file);
-        return [file.basename, ...(enriched.aliases ?? [])];
-    }
-
-    private updateDisplayNameRow(
-        idx: number,
-        canonicalName: string,
-        selectedFile: TFile | null,
-        displayNameRow: HTMLElement,
-        displayNameSelect: HTMLSelectElement,
-        newAliasInput: HTMLInputElement,
-        linkRadioChecked: boolean,
-    ): void {
-        if (!selectedFile || !linkRadioChecked) {
-            displayNameRow.style.display = "none";
-            return;
-        }
-
-        const displayNames = this.getFileDisplayNames(selectedFile);
-        const corrected = tryCorrectSpelling(canonicalName, displayNames);
-
-        if (corrected !== null) {
-            displayNameRow.style.display = "none";
-            this.displayNameOverrides[idx] = null;
-            return;
-        }
-
-        // Phonetic correction failed — show the row
-        displayNameRow.style.display = "flex";
-
-        // Rebuild select options
-        displayNameSelect.empty();
-        for (const name of displayNames) {
-            displayNameSelect.createEl("option", { text: name, value: name });
-        }
-        displayNameSelect.createEl("option", { text: "+ Add alias", value: "__new__" });
-
-        // Default: first alias if available, otherwise basename
-        const defaultName = displayNames.length > 1 ? displayNames[1] : displayNames[0];
-        const current = this.displayNameOverrides[idx];
-        const isKnown = current && displayNames.includes(current);
-        displayNameSelect.value = isKnown ? current! : (current ? "__new__" : defaultName);
-        if (!this.displayNameOverrides[idx]) this.displayNameOverrides[idx] = defaultName;
-
-        const isNew = displayNameSelect.value === "__new__";
-        newAliasInput.style.display = isNew ? "block" : "none";
-        newAliasInput.value = isNew ? (current ?? "") : "";
+        return [...new Set([file.basename, ...(enriched.aliases ?? [])])];
     }
 
     private render(): void {
@@ -349,43 +304,109 @@ export class ResolveEntityModal extends Modal {
                     }
                 };
 
-                // Display name row — shown only when phonetic correction fails
                 const displayNameRow = fileArea.createDiv("resolve-entity-display-name-row");
-                displayNameRow.createEl("span", { text: "Display as:", cls: "resolve-entity-display-name-label" });
+                displayNameRow.createSpan({ text: "Display as", cls: "resolve-entity-display-name-label" });
+                const displayNameField = displayNameRow.createDiv("resolve-entity-display-name-field");
+                const displayNameButton = displayNameField.createEl("button", {
+                    cls: "resolve-entity-display-name-button",
+                    attr: { type: "button", "aria-haspopup": "menu" },
+                });
+                const displayNameText = displayNameButton.createSpan();
+                setIcon(displayNameButton.createSpan({ cls: "resolve-entity-display-name-chevron" }), "chevron-down");
 
-                const displayNameSelect = displayNameRow.createEl("select") as HTMLSelectElement;
-                displayNameSelect.addClass("resolve-entity-display-name-select");
-                displayNameSelect.onchange = () => {
-                    if (displayNameSelect.value === "__new__") {
-                        newAliasInput.style.display = "block";
-                        newAliasInput.focus();
-                        this.displayNameOverrides[idx] = newAliasInput.value.trim() || null;
-                    } else {
-                        newAliasInput.style.display = "none";
-                        this.displayNameOverrides[idx] = displayNameSelect.value;
+                const newAliasInput = displayNameField.createEl("input", {
+                    cls: "resolve-entity-new-alias-input",
+                    attr: { type: "text", placeholder: "New alias…", "aria-label": "New alias" },
+                });
+                newAliasInput.oninput = () => {
+                    this.displayChoices[idx] = { kind: "new-alias", name: newAliasInput.value.trim() };
+                };
+
+                const showDisplayChoice = (label: string, editAlias = false) => {
+                    displayNameText.setText(label);
+                    displayNameButton.setAttribute("aria-label", `Display as: ${label}`);
+                    newAliasInput.hidden = !editAlias;
+                };
+
+                const updateDisplayName = () => {
+                    const file = this.selectedFiles[idx];
+                    const names = file && linkRadio.checked ? this.getFileDisplayNames(file) : [];
+                    const choice = this.displayChoices[idx];
+                    if (names.length === 0 || (choice.kind === "automatic" && tryCorrectSpelling(canonicalName, names) !== null)) {
+                        displayNameRow.style.display = "none";
+                        if (names.length > 0) this.displayChoices[idx] = { kind: "automatic" };
+                        return;
+                    }
+
+                    displayNameRow.style.display = "flex";
+                    switch (choice.kind) {
+                        case "transcript":
+                            showDisplayChoice("Use transcript text");
+                            break;
+                        case "name":
+                            showDisplayChoice(choice.name);
+                            break;
+                        case "new-alias":
+                            newAliasInput.value = choice.name;
+                            showDisplayChoice("Add alias", true);
+                            break;
+                        case "automatic": {
+                            const fallback = names[1] ?? names[0];
+                            this.displayChoices[idx] = { kind: "automatic", fallback };
+                            showDisplayChoice(fallback);
+                            break;
+                        }
                     }
                 };
 
-                const newAliasInput = displayNameRow.createEl("input") as HTMLInputElement;
-                newAliasInput.type = "text";
-                newAliasInput.placeholder = "New alias…";
-                newAliasInput.addClass("resolve-entity-new-alias-input");
-                newAliasInput.style.display = "none";
-                newAliasInput.oninput = () => {
-                    this.displayNameOverrides[idx] = newAliasInput.value.trim() || null;
+                const setDisplayChoice = (choice: LinkDisplayChoice) => {
+                    this.displayChoices[idx] = choice;
+                    updateDisplayName();
                 };
 
-                const refreshDisplayNameRow = (selectedFile: TFile | null) => {
-                    this.displayNameOverrides[idx] = null;
-                    this.updateDisplayNameRow(
-                        idx,
-                        canonicalName,
-                        selectedFile,
-                        displayNameRow,
-                        displayNameSelect,
-                        newAliasInput,
-                        linkRadio.checked,
-                    );
+                displayNameButton.onclick = (event) => {
+                    const file = this.selectedFiles[idx];
+                    if (!file) return;
+
+                    const [title, ...aliases] = this.getFileDisplayNames(file);
+                    const choice = this.displayChoices[idx];
+                    const selectedName = choice.kind === "automatic" ? choice.fallback : choice.kind === "name" ? choice.name : undefined;
+                    const menu = new Menu();
+                    menu.addItem((item) => item
+                        .setTitle("Use transcript text")
+                        .setIcon("quote")
+                        .setChecked(choice.kind === "transcript")
+                        .onClick(() => setDisplayChoice({ kind: "transcript" })));
+                    menu.addSeparator();
+
+                    const addName = (name: string, icon: string) => {
+                        menu.addItem((item) => item
+                            .setTitle(name)
+                            .setIcon(icon)
+                            .setChecked(selectedName === name)
+                            .onClick(() => setDisplayChoice({ kind: "name", name })));
+                    };
+                    addName(title, "file-text");
+                    if (aliases.length > 0) {
+                        menu.addItem((item) => item.setTitle("Aliases").setIsLabel(true));
+                        for (const alias of aliases) addName(alias, "tag");
+                    }
+
+                    menu.addSeparator();
+                    menu.addItem((item) => item
+                        .setTitle("Add alias")
+                        .setIcon("plus")
+                        .onClick(() => {
+                            setDisplayChoice(choice.kind === "new-alias" ? choice : { kind: "new-alias", name: "" });
+                            newAliasInput.focus();
+                        }));
+
+                    const rect = displayNameButton.getBoundingClientRect();
+                    if (typeof menu.showAtPosition === "function") {
+                        menu.showAtPosition({ x: rect.left, y: rect.bottom }, displayNameButton.ownerDocument);
+                    } else {
+                        menu.showAtMouseEvent(event);
+                    }
                 };
 
                 chooseButton.onclick = async () => {
@@ -406,9 +427,10 @@ export class ResolveEntityModal extends Modal {
                         this.selectedFiles[idx] = file;
                         chooseButton.setText(`↗ ${file.basename}`);
                         linkRadio.checked = true;
+                        if (this.displayChoices[idx].kind !== "transcript") {
+                            this.displayChoices[idx] = { kind: "automatic" };
+                        }
                         updateVisibility();
-                        updateMisspellingToggle(file);
-                        refreshDisplayNameRow(file);
                     };
                     modal.open();
                 };
@@ -422,15 +444,7 @@ export class ResolveEntityModal extends Modal {
                     newInput.inputEl.style.display = newRadio.checked ? "block" : "none";
                     newAliasRow.style.display = newRadio.checked ? "flex" : "none";
                     updateMisspellingToggle(linkRadio.checked ? this.selectedFiles[idx] : null);
-                    this.updateDisplayNameRow(
-                        idx,
-                        canonicalName,
-                        linkRadio.checked ? this.selectedFiles[idx] : null,
-                        displayNameRow,
-                        displayNameSelect,
-                        newAliasInput,
-                        linkRadio.checked,
-                    );
+                    updateDisplayName();
                 };
 
                 linkSegment.onclick = () => { linkRadio.checked = true; this.choices[idx] = "link"; updateVisibility(); };
@@ -451,6 +465,10 @@ export class ResolveEntityModal extends Modal {
         if (note) {
             this.addFeedback(controls, "Feedback on this run", note.value,
                 (value) => { note.value = value; });
+        }
+
+        if (this.batchReviewLabel) {
+            controls.createSpan({ text: this.batchReviewLabel, cls: "resolve-entity-batch-progress" });
         }
 
         const applyBtn = controls.createEl("button", { text: "Apply" });
@@ -504,6 +522,7 @@ export class ResolveEntityModal extends Modal {
             current.selectedFile = undefined;
             current.newFile = undefined;
             current.wasManuallyResolved = true;
+            current.displayChoice = choice === "link" ? this.displayChoices[idx] : undefined;
             current.reviewChoice = choice === "link" || choice === "new" ? choice : "ignore";
 
             if (choice === "new") {
@@ -511,7 +530,6 @@ export class ResolveEntityModal extends Modal {
                 if (name) {
                     const alias = this.newFileAliasComponents[idx]?.getValue().trim() || undefined;
                     current.newFile = { baseName: name, ...(alias ? { aliases: [alias] } : {}) };
-                    current.preferredDisplayName = alias;
                 }
             } else if (choice === "link") {
                 const selected = this.selectedFiles[idx];
@@ -519,7 +537,6 @@ export class ResolveEntityModal extends Modal {
                     current.selectedFile = this.utilsEngine.enrichFile(selected);
                 }
                 current.addMisspelling = this.misspellingToggles[idx] ?? undefined;
-                current.preferredDisplayName = this.displayNameOverrides[idx] ?? undefined;
             }
         });
 

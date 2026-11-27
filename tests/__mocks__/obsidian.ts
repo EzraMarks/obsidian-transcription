@@ -41,6 +41,10 @@ export async function requestUrl(options: {
 }
 
 // ── normalizePath ─────────────────────────────────────────────────────────────
+export function getLinkpath(linktext: string): string {
+    return linktext.split("#", 1)[0];
+}
+
 /** Approximation of Obsidian's normalizePath: forward slashes, no duplicate/leading/trailing slashes. */
 export function normalizePath(path: string): string {
     const cleaned = path.replace(/\\/g, "/").replace(/\/+/g, "/").replace(/^\/|\/$/g, "");

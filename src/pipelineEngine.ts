@@ -2,7 +2,7 @@ import he from "he";
 import { Vault, App, TFile, Notice } from "obsidian";
 import nunjucks from "nunjucks";
 import { z } from "zod";
-import { AutoWikilinkEngine, UserCancelledError, UserSuspendedError, SuspendedPipelineState } from "./engines/autoWikilinkEngine";
+import { AutoWikilinkEngine, UserCancelledError, UserSuspendedError, SuspendedPipelineState, type BatchReviewLabel } from "./engines/autoWikilinkEngine";
 import { AudioTranscriptionEngine } from "./engines/audioTranscriptionEngine";
 import { PipelineStep, PipelineInputSource, PipelineDefinition, BasePipelineStep } from "./pipelineDefinition";
 import yaml from "yaml";
@@ -12,8 +12,10 @@ import { StatusBar } from "./status";
 import { errorType, recorderFor, RunLog, StepLog } from "./runLog";
 import { getFilesFromGlob } from "./vaultGlob";
 import { UtilsEngine } from "./engines/utilsEngine";
+import { SerialQueue } from "./serialQueue";
 
 export class PipelineEngine {
+    private readonly reviews = new SerialQueue();
     private readonly audioTranscriptionEngine: AudioTranscriptionEngine;
     private readonly autoWikilinkEngine: AutoWikilinkEngine;
     private readonly utilsEngine: UtilsEngine;
@@ -25,7 +27,7 @@ export class PipelineEngine {
         private readonly app: App,
     ) {
         this.audioTranscriptionEngine = new AudioTranscriptionEngine(settings, vault, statusBar, app);
-        this.autoWikilinkEngine = new AutoWikilinkEngine(settings, vault, statusBar, app);
+        this.autoWikilinkEngine = new AutoWikilinkEngine(settings, vault, statusBar, app, this.reviews);
         this.utilsEngine = new UtilsEngine(settings, vault, app);
     }
 
@@ -35,7 +37,7 @@ export class PipelineEngine {
         return folder.children.filter((f): f is TFile => f instanceof TFile && f.extension === "md");
     }
 
-    async runPipeline(activeFile: TFile, inputFile: TFile, pipelineFile: TFile, runLog?: RunLog): Promise<string> {
+    async runPipeline(activeFile: TFile, inputFile: TFile, pipelineFile: TFile, runLog?: RunLog, signal?: AbortSignal, batchReviewLabel?: BatchReviewLabel): Promise<string> {
         const pipelineDefinition = await this.parsePipelineDefinition(pipelineFile);
         await runLog?.setPipeline(pipelineDefinition);
         if (!pipelineDefinition.steps?.length) {
@@ -49,7 +51,7 @@ export class PipelineEngine {
 
         for (const step of pipelineDefinition.steps) {
             const scopedContext = { ...context, ...results };
-            const result = await this.executeStepAndTag(step, scopedContext, runLog);
+            const result = await this.executeStepAndTag(step, scopedContext, runLog, signal, batchReviewLabel);
             if (result !== undefined) {
                 results[step.name] = result;
                 lastSuccessfulStepName = step.name;
@@ -63,11 +65,11 @@ export class PipelineEngine {
         return results[lastSuccessfulStepName];
     }
 
-    async resumeFromSuspended(state: SuspendedPipelineState): Promise<string> {
+    async resumeFromSuspended(state: SuspendedPipelineState, signal?: AbortSignal): Promise<string> {
         const runLog = state.runLog;
         const loggedStep = runLog?.getPausedStep();
         const linkedText = await this.recordStep(runLog, loggedStep, () =>
-            this.autoWikilinkEngine.resumeAutoWikilink(state, loggedStep),
+            this.autoWikilinkEngine.resumeAutoWikilink(state, loggedStep, signal),
         );
 
         // Re-parse pipeline to get steps after auto_wikilink
@@ -89,7 +91,7 @@ export class PipelineEngine {
         let lastResult = linkedText;
 
         for (const step of remainingSteps) {
-            const result = await this.executeStepAndTag(step, updatedContext, runLog);
+            const result = await this.executeStepAndTag(step, updatedContext, runLog, signal, state.batchReviewLabel);
             if (result !== undefined) {
                 updatedContext = { ...updatedContext, [step.name]: result };
                 lastResult = result;
@@ -142,10 +144,10 @@ export class PipelineEngine {
         return context;
     }
 
-    private async executeStepAndTag(step: PipelineStep, context: Record<string, string>, runLog?: RunLog): Promise<string | undefined> {
+    private async executeStepAndTag(step: PipelineStep, context: Record<string, string>, runLog?: RunLog, signal?: AbortSignal, batchReviewLabel?: BatchReviewLabel): Promise<string | undefined> {
         const loggedStep = runLog?.beginStep(step.name, step.type);
         try {
-            return await this.recordStep(runLog, loggedStep, () => this.executeStep(step, context, runLog, loggedStep));
+            return await this.recordStep(runLog, loggedStep, () => this.executeStep(step, context, runLog, loggedStep, signal, batchReviewLabel));
         } catch (error) {
             if (error instanceof UserSuspendedError) {
                 error.scopedContext = context;
@@ -181,7 +183,8 @@ export class PipelineEngine {
         }
     }
 
-    private async executeStep(step: PipelineStep, context: Record<string, string>, runLog?: RunLog, loggedStep?: StepLog): Promise<string | undefined> {
+    private async executeStep(step: PipelineStep, context: Record<string, string>, runLog?: RunLog, loggedStep?: StepLog, signal?: AbortSignal, batchReviewLabel?: BatchReviewLabel): Promise<string | undefined> {
+        if (signal?.aborted) throw new UserCancelledError();
         // TODO: Debug the "if" condition - seems to not work properly
         if (step.if) {
             const conditionResult = this.renderTemplatedString(step.if, context);
@@ -231,8 +234,7 @@ export class PipelineEngine {
             case "human": {
                 const renderedPrompt = he.decode(nunjucks.renderString(step.prompt, context));
                 if (loggedStep) loggedStep.input = { prompt: renderedPrompt };
-                new Notice(renderedPrompt);
-                return await this.waitForUserResponse(renderedPrompt);
+                return this.reviews.run(() => this.waitForUserResponse(renderedPrompt, signal));
             }
 
             case "templating": {
@@ -267,7 +269,7 @@ export class PipelineEngine {
                         })),
                     };
                 }
-                return await this.autoWikilinkEngine.applyAutoWikilink(input, entityTypes, runLog, loggedStep);
+                return await this.autoWikilinkEngine.applyAutoWikilink(input, entityTypes, runLog, loggedStep, signal, batchReviewLabel);
             }
 
             case "add_headers": {
@@ -350,10 +352,14 @@ export class PipelineEngine {
         }
     }
 
-    private async waitForUserResponse(prompt: string): Promise<string> {
-        return new Promise((resolve) => {
+    private async waitForUserResponse(prompt: string, signal?: AbortSignal): Promise<string> {
+        if (signal?.aborted) throw new UserCancelledError();
+        new Notice(prompt);
+        const response = await new Promise<string | null>((resolve) => {
             new PromptModal(this.app, prompt, resolve).open();
         });
+        if (response === null || signal?.aborted) throw new UserCancelledError();
+        return response;
     }
 
     private parsePromptChainSpecFile(fullText: string): PipelineDefinition {

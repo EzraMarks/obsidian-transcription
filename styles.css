@@ -8,6 +8,41 @@
     border-top: none;
 }
 
+.transcription-file-list .transcription-file-heading {
+    margin: var(--size-4-3) 0 0;
+    color: var(--text-muted);
+    font-size: var(--font-ui-smaller);
+    font-weight: var(--font-semibold);
+}
+
+.transcription-file-list .transcription-file-heading:first-child {
+    margin-top: 0;
+}
+
+.transcription-file-list .transcription-file-heading + .setting-item {
+    padding-top: var(--size-4-1);
+}
+
+.transcription-activity {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--size-4-2);
+    color: var(--text-muted);
+}
+
+.transcription-activity[hidden] {
+    display: none;
+}
+
+.transcription-activity::before {
+    content: "";
+    width: 5px;
+    height: 5px;
+    flex: none;
+    border-radius: 50%;
+    background: var(--interactive-accent);
+}
+
 /* Resolve Entity Modal */
 
 .resolve-entity-modal {
@@ -123,7 +158,7 @@
     .resolve-entity-new-alias-row,
     .resolve-entity-display-name-row {
         display: none;
-        align-items: center;
+        align-items: baseline;
         gap: var(--size-4-2);
         margin-top: var(--size-4-2);
     }
@@ -134,14 +169,40 @@
         white-space: nowrap;
     }
 
-    .resolve-entity-display-name-select {
+    .resolve-entity-display-name-field {
+        display: flex;
         flex: 1;
+        flex-direction: column;
+        gap: var(--size-4-2);
         min-width: 0;
+    }
+
+    .resolve-entity-display-name-button {
+        display: flex;
+        justify-content: space-between;
+        gap: var(--size-4-2);
+        min-width: 0;
+        width: 100%;
+        text-align: start;
+
+        > span:first-child {
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+    }
+
+    .resolve-entity-display-name-chevron {
+        display: flex;
+        flex: none;
+        color: var(--text-muted);
     }
 
     .resolve-entity-new-alias-input {
         flex: 1;
         min-width: 0;
+
+        &[hidden] { display: none; }
     }
 
     .resolve-entity-context-panel {
@@ -156,12 +217,19 @@
 
     .resolve-entity-controls {
         display: flex;
+        align-items: center;
         gap: var(--size-4-2);
         justify-content: flex-end;
         margin-top: var(--size-4-2);
     }
 }
 
+
+.resolve-entity-batch-progress {
+    color: var(--text-muted);
+    font-size: var(--font-ui-smaller);
+    white-space: nowrap;
+}
 
 .resolve-entity-badge {
     font-size: var(--font-ui-smaller);
@@ -206,14 +274,13 @@
 
 .suspend-resume-filename {
     font-weight: var(--font-semibold);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    overflow-wrap: anywhere;
 }
 
-.suspend-resume-date {
+.suspend-resume-details {
     font-size: var(--font-ui-smaller);
     color: var(--text-muted);
+    overflow-wrap: anywhere;
 }
 
 .suspend-resume-buttons {

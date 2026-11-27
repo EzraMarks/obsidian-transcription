@@ -28,10 +28,13 @@ vi.mock("src/resolveEntityModal", () => ({
     },
 }));
 
+import Transcription from "src/main";
+import { TranscriptionModal } from "src/transcriptionModal";
 import { PipelineEngine } from "src/pipelineEngine";
 import { RunLog } from "src/runLog";
 import { DEFAULT_SETTINGS } from "src/settings";
-import { SuspendedPipelineState, UserSuspendedError } from "src/engines/autoWikilinkEngine";
+import { AutoWikilinkEngine, SuspendedPipelineState, UserCancelledError, UserSuspendedError, type LinkDisplayChoice } from "src/engines/autoWikilinkEngine";
+import { SelectionConfidence } from "src/engines/selectionConfidence";
 // @ts-ignore -- plain ESM helper without type declarations
 import { extractStep, summarizeRun } from "../scripts/lib/runLogReport.mjs";
 
@@ -116,6 +119,185 @@ beforeEach(() => {
 afterEach(() => {
     vi.unstubAllGlobals();
     modalScript.length = 0;
+});
+
+describe("recording headings", () => {
+    it("groups recordings in note order under the heading above their first link or embed", () => {
+        const journal = file("Journal/2026-W48.md");
+        const intro = file("Audio/intro.m4a");
+        const first = file("Audio/first.m4a");
+        const second = file("Audio/second.m4a");
+        const third = file("Audio/third.m4a");
+        const position = (offset: number) => ({ start: { offset } });
+        const getFirstLinkpathDest = vi.fn((link: string) => [intro, first, second, third].find(
+            (recording) => recording.name === link,
+        ));
+        const app = {
+            metadataCache: {
+                getFileCache: () => ({
+                    headings: [
+                        { heading: "Tuesday", position: position(40) },
+                        { heading: "Monday", position: position(10) },
+                        { heading: "Evening", position: position(20) },
+                    ],
+                    links: [
+                        { link: intro.name, position: position(1) },
+                        { link: first.name, position: position(50) },
+                        { link: second.name, position: position(55) },
+                        { link: third.name, position: position(60) },
+                    ],
+                    embeds: [{ link: first.name, position: position(30) }],
+                }),
+                getFirstLinkpathDest,
+            },
+        };
+        const modal = Object.assign(
+            new TranscriptionModal(app as any, journal, [third, second, intro, first], [], () => {}),
+            { app },
+        );
+
+        expect(modal["getRecordingGroups"]()).toEqual([
+            { files: [intro] },
+            { heading: "Evening", files: [first] },
+            { heading: "Tuesday", files: [second, third] },
+        ]);
+        expect(getFirstLinkpathDest).toHaveBeenCalledWith(first.name, journal.path);
+    });
+});
+
+describe("journal writes", () => {
+    it("inserts after links and embeds even while their cached offsets are stale", async () => {
+        const note = file("Journal/2026-W48.md");
+        const first = file("Audio/first.m4a");
+        const second = file("Audio/second.m4a");
+        const firstLink = "![[first.m4a|Monday recording]]";
+        const secondLink = "[Tuesday recording](Audio/second.m4a)";
+        let contents = `## Monday\n${firstLink}\n\n## Tuesday\n${secondLink}\n`;
+        const reference = (link: string, original: string) => ({
+            link,
+            original,
+            position: { start: { offset: contents.indexOf(original) } },
+        });
+        const metadata = {
+            embeds: [reference(first.name, firstLink)],
+            links: [reference(second.path, secondLink)],
+        };
+        const plugin = Object.assign(new Transcription({} as any, {} as any), {
+            app: {
+                metadataCache: {
+                    getFileCache: () => metadata,
+                    getFirstLinkpathDest: (link: string) => link === first.name ? first : second,
+                },
+                vault: {
+                    process: async (_note: TFile, update: (text: string) => string) => {
+                        contents = update(contents);
+                    },
+                },
+            },
+        });
+
+        await Promise.all([
+            plugin["finishTranscription"](note, first, "First transcript"),
+            plugin["finishTranscription"](note, second, "Second transcript"),
+        ]);
+
+        const expected = `## Monday\n${firstLink}\nFirst transcript\n\n## Tuesday\n${secondLink}\nSecond transcript\n`;
+        expect(contents).toBe(expected);
+        contents = contents.replace(secondLink, "");
+        await expect(plugin["finishTranscription"](note, second, "Misplaced")).rejects.toThrow("Could not locate");
+        expect(contents).toBe(expected.replace(secondLink, ""));
+    });
+
+    it("skips a cancelled write after the preceding write finishes", async () => {
+        const note = file("Journal/2026-W48.md");
+        const controller = new AbortController();
+        let release!: () => void;
+        const waiting = new Promise<void>((resolve) => { release = resolve; });
+        const process = vi.fn(async () => { await waiting; });
+        const plugin = Object.assign(new Transcription({} as any, {} as any), { app: { vault: { process } } });
+
+        const first = plugin["finishTranscription"](note, null, "First transcript");
+        await Promise.resolve();
+        expect(process).toHaveBeenCalledTimes(1);
+
+        const second = plugin["finishTranscription"](note, null, "Cancelled transcript", undefined, controller.signal);
+        const cancelled = expect(second).rejects.toBeInstanceOf(UserCancelledError);
+        controller.abort();
+        release();
+
+        await Promise.all([first, cancelled]);
+        expect(process).toHaveBeenCalledTimes(1);
+    });
+});
+
+describe("batch transcription", () => {
+    it("starts every recording in parallel and updates the activity count as each finishes", async () => {
+        const plugin = new Transcription({} as any, {} as any);
+        plugin.settings = { ...DEFAULT_SETTINGS };
+        const activity = { textContent: "", hidden: true } as HTMLElement;
+        plugin["transcriptionActivityEl"] = activity;
+        const journal = file("Journal/2026-W48.md");
+        const pipeline = file("Pipelines/Journal.md");
+        const first = file("Audio/first.m4a");
+        const second = file("Audio/second.m4a");
+        let finishFirst!: () => void;
+        const review = new Promise<void>((resolve) => { finishFirst = resolve; });
+        const transcribe = vi.spyOn(plugin, "transcribeAndWrite")
+            .mockImplementationOnce(() => review)
+            .mockResolvedValueOnce(undefined);
+
+        plugin["startRecordings"](journal, [first, second], pipeline);
+        const [firstTask, secondTask] = plugin["ongoingTranscriptionTasks"].map(({ task }) => task);
+        expect(activity).toMatchObject({ hidden: false, textContent: "Transcribing · 2" });
+        await secondTask;
+        expect(activity).toMatchObject({ hidden: false, textContent: "Transcribing" });
+
+        expect(transcribe.mock.calls.map(([, recording]) => recording)).toEqual([first, second]);
+        const [firstLabel, secondLabel] = transcribe.mock.calls.map((call) => call[4]);
+        expect(secondLabel?.()).toBe("1 of 2");
+        expect(firstLabel?.()).toBe("2 of 2");
+        expect(secondLabel?.()).toBe("1 of 2");
+
+        finishFirst();
+        await firstTask;
+        expect(activity).toMatchObject({ hidden: true, textContent: "" });
+
+        expect(transcribe.mock.calls.map(([, recording]) => recording)).toEqual([first, second]);
+        expect(plugin["ongoingTranscriptionTasks"]).toHaveLength(0);
+    });
+
+    it("prepares both recordings while presenting one review at a time", async () => {
+        const env = buildEnv();
+        const engine = new PipelineEngine({ ...DEFAULT_SETTINGS }, env.vault as any, null, env.app as any);
+        let applyFirst: (() => void) | undefined;
+        let firstClosed = false;
+        modalScript.push(([, selections, , , , onComplete, , , label]) => {
+            expect(label).toBe("1 of 2");
+            applyFirst = () => {
+                firstClosed = true;
+                onComplete(selections);
+            };
+        });
+        modalScript.push(([, selections, , , , onComplete, , , label]) => {
+            expect(label).toBe("2 of 2");
+            expect(firstClosed).toBe(true);
+            onComplete(selections);
+        });
+
+        let reviewsOpened = 0;
+        const batchReviewLabel = () => `${++reviewsOpened} of 2`;
+        const first = engine.runPipeline(env.journal, env.audio, env.pipelineFile, undefined, undefined, batchReviewLabel);
+        const second = engine.runPipeline(env.journal, file("Audio/another.m4a"), env.pipelineFile, undefined, undefined, batchReviewLabel);
+
+        await vi.waitFor(() => {
+            expect(fetchCalls).toHaveLength(2);
+            expect(applyFirst).toBeDefined();
+        });
+        expect(modalScript).toHaveLength(1);
+        applyFirst!();
+        await Promise.all([first, second]);
+        expect(modalScript).toHaveLength(0);
+    });
 });
 
 describe("run log lifecycle through pause and resume", () => {
@@ -261,6 +443,55 @@ describe("run log lifecycle through pause and resume", () => {
         expect(extracted.pipelineStep.type).toBe("auto_wikilink");
         expect(extracted.pipelineChangedOnResume).toBe(false);
         expect(extracted).not.toHaveProperty("pipelineStepAtResume");
+    });
+
+    it.each([
+        {
+            choice: "transcript text",
+            displayChoice: { kind: "transcript" } satisfies LinkDisplayChoice,
+            expected: "### jon and Jon\n[[Jon|jon]] called.\nLater, [[Jon|my friend]] emailed.",
+            aliasWrites: 0,
+        },
+        {
+            choice: "an explicitly chosen new alias",
+            displayChoice: { kind: "new-alias", name: "Jon from work $&" } satisfies LinkDisplayChoice,
+            expected: "### Jon from work $& and Jon from work $&\n[[Jon|Jon from work $&]] called.\nLater, [[Jon|Jon from work $&]] emailed.",
+            aliasWrites: 1,
+        },
+    ])("uses $choice for each mention after resuming", async ({ displayChoice, expected, aliasWrites }) => {
+        const env = buildEnv();
+        const engine = new AutoWikilinkEngine({ ...DEFAULT_SETTINGS }, env.vault as any, null, env.app as any);
+        const state: SuspendedPipelineState = {
+            parentFilePath: env.journal.path,
+            pipelineFilePath: env.pipelineFile.path,
+            autoWikilinkStepName: "links",
+            taggedText: [
+                '### <entity id="Jon" type="person">jon</entity> and Jon',
+                '<entity id="Jon" type="person">jon</entity> called.',
+                'Later, <entity id="Jon" type="person">my friend</entity> emailed.',
+            ].join("\n"),
+            selections: [{
+                entity: { canonicalName: "Jon", type: "person", occurrences: [] },
+                candidatePaths: ["People/Jon.md"],
+                confidence: SelectionConfidence.Likely,
+                userChoice: "link",
+                chosenFilePath: "People/Jon.md",
+                displayChoice,
+            }],
+            fileTypeTags: {},
+            scopedContext: {},
+            suspendedAt: Date.now(),
+        };
+        modalScript.push(([, selections, , , , onComplete]) => {
+            expect(selections[0].displayChoice).toEqual(displayChoice);
+            onComplete(selections);
+        });
+
+        const output = await engine.resumeAutoWikilink(state);
+
+        expect(output).toBe(expected);
+        expect(env.app.fileManager.processFrontMatter).toHaveBeenCalledTimes(aliasWrites);
+        expect(fetchCalls).toHaveLength(0);
     });
 
     it("keeps only safe error classes when a provider call fails", async () => {

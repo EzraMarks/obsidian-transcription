@@ -1,3 +1,4 @@
+import { SerialQueue } from "../serialQueue";
 import { TFile, Vault, App } from "obsidian";
 import { TranscriptionSettings } from "src/settings";
 import { StatusBar } from "../status";
@@ -62,6 +63,11 @@ export interface ExtractedEntityWithFileCandidates {
 }
 
 
+export type LinkDisplayChoice =
+    | { kind: "automatic"; fallback?: string }
+    | { kind: "transcript" }
+    | { kind: "name" | "new-alias"; name: string };
+
 /** The extracted entity being matched and the chosen file */
 export interface EntityFileSelection {
     entityWithFileCandidates: ExtractedEntityWithFileCandidates;
@@ -71,8 +77,7 @@ export interface EntityFileSelection {
     confidence: SelectionConfidence;
     /** Whether to add the transcribed name as a misspelling on the linked file. Undefined = use default (true). */
     addMisspelling?: boolean;
-    /** User-chosen display name when phonetic correction fails. If new (not in basename/aliases), gets saved as an alias. */
-    preferredDisplayName?: string;
+    displayChoice?: LinkDisplayChoice;
     /** Explicit human choice from the review dialog (set on apply, or restored on resume). */
     reviewChoice?: ReviewChoice;
     reviewNote?: string;
@@ -112,7 +117,7 @@ export function buildLinkDecisions(selections: EntityFileSelection[], suggestion
             reviewNote: selection.reviewNote?.trim() || undefined,
             chosenPath,
             newFile: choice === "new" ? selection.newFile : undefined,
-            preferredDisplayName: selection.preferredDisplayName,
+            displayChoice: selection.displayChoice,
             addMisspelling: selection.addMisspelling,
             ...classifyLinkDecision({ suggestedPath: suggestion?.suggestedPath, choice, chosenPath }),
         };
@@ -135,12 +140,17 @@ export interface SuspendedSelection {
     chosenFilePath?: string;
     newFileName?: string;
     addMisspelling?: boolean;
-    preferredDisplayName?: string;
+    displayChoice?: LinkDisplayChoice;
+    newFileAlias?: string;
 }
+
+export type BatchReviewLabel = () => string;
 
 export interface SuspendedPipelineState {
     runLog?: RunLog;
     parentFilePath: string;
+    audioFilePath?: string;
+    batchReviewLabel?: BatchReviewLabel;
     pipelineFilePath: string;
     autoWikilinkStepName: string;
     taggedText: string;
@@ -242,6 +252,7 @@ export class AutoWikilinkEngine {
         private readonly vault: Vault,
         private readonly statusBar: StatusBar | null,
         private readonly app: App,
+        private readonly reviews = new SerialQueue(),
     ) {
         this.utilsEngine = new UtilsEngine(settings, vault, app);
         this.backlinkEngine = new BacklinkEngine(settings, vault, app, this.utilsEngine);
@@ -254,7 +265,7 @@ export class AutoWikilinkEngine {
     private static readonly SEMANTIC_MAX_BATCHES = 2;
 
     /** Main entry point: applies auto-wikilinks to the given text */
-    async applyAutoWikilink(input: string, entityTypes: EntityTypeConfig[], runLog?: RunLog, loggedStep?: StepLog): Promise<string> {
+    async applyAutoWikilink(input: string, entityTypes: EntityTypeConfig[], runLog?: RunLog, loggedStep?: StepLog, signal?: AbortSignal, batchReviewLabel?: BatchReviewLabel): Promise<string> {
         const record = recorderFor(loggedStep);
 
         // Tag all entity types in one LLM call
@@ -369,9 +380,9 @@ export class AutoWikilinkEngine {
             }));
         }
         await runLog?.save();
-        const finalSelections = await this.logReview(loggedStep, () => this.openResolveModal(
-            selections, allEnrichedFiles, fileTypeTags, taggedText, runLog,
-        ));
+        const finalSelections = await this.reviews.run(() => this.logReview(loggedStep, () => this.openResolveModal(
+            selections, allEnrichedFiles, fileTypeTags, taggedText, runLog, signal, batchReviewLabel,
+        )));
 
         // Persist any new transcription spellings as misspellings on the target files
         await this.updateMisspellingsFromSelections(finalSelections);
@@ -386,7 +397,7 @@ export class AutoWikilinkEngine {
      * Re-open the wikilink dialog from a saved suspended state, with fresh vault data.
      * Returns the final linked text, or throws UserCancelledError / UserSuspendedError.
      */
-    async resumeAutoWikilink(state: SuspendedPipelineState, loggedStep?: StepLog): Promise<string> {
+    async resumeAutoWikilink(state: SuspendedPipelineState, loggedStep?: StepLog, signal?: AbortSignal): Promise<string> {
         // Rebuild allEnrichedFiles from live vault so newly-created notes appear
         const allEnrichedFiles = this.app.vault
             .getMarkdownFiles()
@@ -411,7 +422,7 @@ export class AutoWikilinkEngine {
                 saved.userChoice === "new" && saved.newFileName
                     ? {
                         baseName: saved.newFileName,
-                        ...(saved.preferredDisplayName ? { aliases: [saved.preferredDisplayName] } : {}),
+                        ...(saved.newFileAlias ? { aliases: [saved.newFileAlias] } : {}),
                     }
                     : undefined;
 
@@ -421,15 +432,15 @@ export class AutoWikilinkEngine {
                 newFile,
                 confidence: saved.confidence,
                 addMisspelling: saved.addMisspelling,
-                preferredDisplayName: saved.preferredDisplayName,
+                displayChoice: saved.displayChoice,
                 reviewChoice: saved.userChoice,
                 reviewNote: saved.reviewNote,
             };
         });
 
-        const finalSelections = await this.logReview(loggedStep, () => this.openResolveModal(
-            selections, allEnrichedFiles, fileTypeTags, state.taggedText, state.runLog,
-        ));
+        const finalSelections = await this.reviews.run(() => this.logReview(loggedStep, () => this.openResolveModal(
+            selections, allEnrichedFiles, fileTypeTags, state.taggedText, state.runLog, signal, state.batchReviewLabel,
+        )));
 
         await this.updateMisspellingsFromSelections(finalSelections);
         await this.persistNewAliases(finalSelections);
@@ -467,7 +478,10 @@ export class AutoWikilinkEngine {
         fileTypeTags: Map<string, string[]>,
         taggedText: string,
         runLog?: RunLog,
+        signal?: AbortSignal,
+        batchReviewLabel?: BatchReviewLabel,
     ): Promise<EntityFileSelection[]> {
+        if (signal?.aborted) throw new UserCancelledError();
         // Nothing to review: the modal would close without resolving and hang the pipeline.
         if (selections.length === 0) return [];
 
@@ -483,9 +497,11 @@ export class AutoWikilinkEngine {
                 resolve,
                 (s) => { suspendedSelections = s; resolve(null); },
                 note,
+                batchReviewLabel?.(),
             ).open();
         });
 
+        if (signal?.aborted) throw new UserCancelledError();
         if (runLog && note && note.value.trim() !== runLog.note) await runLog.setNote(note.value);
 
         if (suspendedSelections !== null) {
@@ -1101,7 +1117,9 @@ Return the best matching candidate ID, or "none" if no candidate is appropriate.
      */
     private async persistNewAliases(selections: EntityFileSelection[]): Promise<void> {
         for (const sel of selections) {
-            if (!sel.selectedFile || !sel.preferredDisplayName) continue;
+            const choice = sel.displayChoice;
+            if (!sel.selectedFile || choice?.kind !== "new-alias" || !choice.name) continue;
+            const alias = choice.name;
 
             const file = sel.selectedFile.file;
             const enriched = this.utilsEngine.enrichFile(file);
@@ -1110,18 +1128,18 @@ Return the best matching candidate ID, or "none" if no candidate is appropriate.
                 ...(enriched.aliases ?? []),
             ].map((n) => n.toLowerCase());
 
-            if (knownAliasNames.includes(sel.preferredDisplayName.toLowerCase())) continue;
+            if (knownAliasNames.includes(alias.toLowerCase())) continue;
 
             await this.app.fileManager.processFrontMatter(file, (fm) => {
                 const existing: string[] = Array.isArray(fm.aliases) ? fm.aliases : [];
                 const existingLower = existing.map((s: string) => s.toLowerCase());
-                if (!existingLower.includes(sel.preferredDisplayName!.toLowerCase())) {
-                    fm.aliases = [...existing, sel.preferredDisplayName!];
+                if (!existingLower.includes(alias.toLowerCase())) {
+                    fm.aliases = [...existing, alias];
                 }
                 // Promote from misspelling to alias — remove it from misspellings if present
                 const existingMisspellings: string[] = Array.isArray(fm.misspellings) ? fm.misspellings : [];
                 fm.misspellings = existingMisspellings.filter(
-                    (m: string) => m.toLowerCase() !== sel.preferredDisplayName!.toLowerCase(),
+                    (m: string) => m.toLowerCase() !== alias.toLowerCase(),
                 );
                 if (fm.misspellings.length === 0) delete fm.misspellings;
             });
@@ -1131,8 +1149,13 @@ Return the best matching candidate ID, or "none" if no candidate is appropriate.
     private resolveDisplayName(sel: EntityFileSelection, surfaceText: string): string | null {
         const targetName = sel.selectedFile?.file.basename || sel.newFile?.baseName;
         if (!targetName) return null;
+        const choice = sel.displayChoice;
+        if (choice?.kind === "transcript") return surfaceText;
+        if (choice && "name" in choice && choice.name) return choice.name;
+
         const displayNames = [targetName, ...(sel.selectedFile?.aliases ?? sel.newFile?.aliases ?? [])];
-        return tryCorrectSpelling(surfaceText, displayNames) ?? sel.preferredDisplayName ?? surfaceText;
+        const fallback = choice?.kind === "automatic" ? choice.fallback : sel.newFile?.aliases?.[0];
+        return tryCorrectSpelling(surfaceText, displayNames) ?? fallback ?? surfaceText;
     }
 
     // TODO: Make it parameterizable whether we link all occurrences or only the first occurrence per line for each entity
@@ -1148,50 +1171,46 @@ Return the best matching candidate ID, or "none" if no candidate is appropriate.
             }
         }
 
-        // Split into lines to check for headers
-        const lines = taggedText.split(/\r?\n/);
+        const headingNames = new Map<string, string>();
+        for (const [canonicalName, sel] of entityToSelection) {
+            if (sel.displayChoice?.kind === "transcript") continue;
+            const displayName = this.resolveDisplayName(sel, canonicalName);
+            if (displayName !== null) headingNames.set(canonicalName.toLowerCase(), displayName);
+        }
+        const escapedNames = [...headingNames.keys()]
+            .sort((a, b) => b.length - a.length)
+            .map(name => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+        // Match tagged and untagged names in one pass. Replacement text can itself contain a name.
+        const headingPattern = new RegExp(
+            entityRegex.source + (escapedNames.length ? `|(\\b(?:${escapedNames.join("|")})\\b)` : ""),
+            "gi",
+        );
 
-        const replacedLines = lines.map((line) => {
-            const isHeader = /^#+ /.test(line);
+        return taggedText.split(/\r?\n/).map((line) => {
+            if (/^#+ /.test(line)) {
+                return line.replace(headingPattern, (match, canonicalName, surfaceText, untagged) => {
+                    if (canonicalName === undefined) return headingNames.get(untagged.toLowerCase()) ?? match;
 
-            // Track which entities have already been linked in this line
-            const linkedEntities = new Set<string>();
-
-            // Replace entities in the line, only linking the first occurrence per entity
-            let result = line.replace(entityRegex, (_fullMatch, canonicalName, surfaceText) => {
-                const sel = entityToSelection.get(canonicalName);
-                const displayName = sel ? this.resolveDisplayName(sel, surfaceText) : null;
-
-                if (displayName === null) return surfaceText; // no selection → unwrap
-
-                if (isHeader) return displayName; // headers: corrected name, no wikilink
-
-                // Body: wikilink on first occurrence, plain display name after
-                const targetName = sel!.selectedFile?.file.basename || sel!.newFile!.baseName;
-                if (!linkedEntities.has(canonicalName)) {
-                    linkedEntities.add(canonicalName);
-                    return targetName === displayName ? `[[${targetName}]]` : `[[${targetName}|${displayName}]]`;
-                }
-                return displayName;
-            });
-
-            // LLMs reliably skip tagging entity names in markdown headers. Do a second pass:
-            // for each resolved entity, replace any untagged occurrence of its canonical name
-            // in header lines with the corrected display name.
-            if (isHeader) {
-                for (const [canonicalName, sel] of entityToSelection) {
-                    const displayName = this.resolveDisplayName(sel, canonicalName);
-                    if (displayName === null) continue;
-
-                    const escaped = canonicalName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-                    result = result.replace(new RegExp(`\\b${escaped}\\b`, "gi"), displayName);
-                }
+                    const sel = entityToSelection.get(canonicalName);
+                    return (sel && this.resolveDisplayName(sel, surfaceText)) ?? surfaceText;
+                });
             }
 
-            return result;
-        });
+            // Link only the first occurrence of an entity on each line.
+            const linkedEntities = new Set<string>();
+            return line.replace(entityRegex, (_match, canonicalName, surfaceText) => {
+                const sel = entityToSelection.get(canonicalName);
+                if (!sel) return surfaceText;
 
-        return replacedLines.join("\n");
+                const displayName = this.resolveDisplayName(sel, surfaceText);
+                if (displayName === null) return surfaceText;
+                if (linkedEntities.has(canonicalName)) return displayName;
+
+                linkedEntities.add(canonicalName);
+                const targetName = sel.selectedFile?.file.basename || sel.newFile!.baseName;
+                return targetName === displayName ? `[[${targetName}]]` : `[[${targetName}|${displayName}]]`;
+            });
+        }).join("\n");
     }
 
     private async createNewFile(folderPath: string, fileData: NewFile): Promise<TFile> {

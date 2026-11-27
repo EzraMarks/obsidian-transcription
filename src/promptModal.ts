@@ -3,9 +3,10 @@ import { App, Modal, Setting } from "obsidian";
 export class PromptModal extends Modal {
     result = "";
     promptText: string;
-    onSubmit: (result: string) => void;
+    private submitted = false;
+    onSubmit: (result: string | null) => void;
 
-    constructor(app: App, promptText: string, onSubmit: (result: string) => void) {
+    constructor(app: App, promptText: string, onSubmit: (result: string | null) => void) {
         super(app);
         this.promptText = promptText;
         this.onSubmit = onSubmit;
@@ -32,8 +33,8 @@ export class PromptModal extends Modal {
                 .setButtonText("Submit")
                 .setCta()
                 .onClick(() => {
+                    this.submitted = true;
                     this.close();
-                    this.onSubmit(this.result);
                 }),
         );
     }
@@ -41,5 +42,6 @@ export class PromptModal extends Modal {
     onClose() {
         const { contentEl } = this;
         contentEl.empty();
+        this.onSubmit(this.submitted ? this.result : null);
     }
 }
