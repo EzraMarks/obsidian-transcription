@@ -30,6 +30,12 @@ const SECTION_DEFS: { confidence: SelectionConfidence; label: string }[] = [
 ];
 
 
+const DISPLAY_HELP_ID = "resolve-entity-display-help";
+/** What the link-text button beside each linked note does. Kept short: shown once for the whole review. */
+const DISPLAY_HELP =
+    "“Auto” chooses wording for each mention. An arrow previews a change. With no arrow, wording stays as written. " +
+    "“Use transcript text” keeps each mention’s wording. Choosing a title or alias uses it for every mention.";
+
 export class ResolveEntityModal extends Modal {
     private readonly selections: EntityFileSelection[];
     private readonly allFiles: EnrichedFile[];
@@ -372,7 +378,9 @@ export class ResolveEntityModal extends Modal {
                     displayNameButton.title = "Display as";
                     switch (choice.kind) {
                         case "transcript":
-                            showDisplayChoice("transcript text");
+                            // Reads "as transcribed": each mention keeps its own wording, by choice.
+                            showDisplayChoice("transcribed");
+                            displayNameButton.setAttribute("aria-label", "Display as transcribed · Keeps each mention’s wording");
                             break;
                         case "name":
                             showDisplayChoice(choice.name);
@@ -515,8 +523,26 @@ export class ResolveEntityModal extends Modal {
             }
         }
 
+        // One shared explanation of the link-text button, opened from the footer, instead of an icon per row.
+        const displayHelp = contentEl.createEl("p", {
+            cls: "transcription-feedback-help resolve-entity-display-help",
+            attr: { id: DISPLAY_HELP_ID },
+            text: DISPLAY_HELP,
+        });
+        displayHelp.hidden = true;
+
         const note = this.runNote;
         const controls = contentEl.createDiv("resolve-entity-controls");
+        const helpButton = controls.createEl("button", {
+            cls: "clickable-icon transcription-feedback-info resolve-entity-display-help-button",
+            attr: { type: "button", "aria-label": "How link text works", title: "How link text works",
+                "aria-expanded": "false", "aria-controls": DISPLAY_HELP_ID },
+        });
+        setIcon(helpButton, "info");
+        helpButton.addEventListener("click", () => {
+            displayHelp.hidden = !displayHelp.hidden;
+            helpButton.setAttribute("aria-expanded", String(!displayHelp.hidden));
+        });
         if (note) {
             this.addFeedback(controls, "Feedback on this run", note.value,
                 (value) => { note.value = value; });

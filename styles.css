@@ -485,6 +485,18 @@ button.transcription-feedback.has-feedback {
     font-size: var(--font-ui-small);
 }
 
+/* Shared link-text help in the entity review: footer info button, text just above the footer. */
+.resolve-entity-display-help {
+    margin-top: var(--size-4-2);
+    &[hidden] { display: none; }
+}
+
+.resolve-entity-display-help-button {
+    margin-inline-end: auto;
+    color: var(--text-muted);
+    svg { width: 15px; height: 15px; }
+}
+
 /* Unclear-audio summary in the entity review: one quiet line, nothing to act on. */
 .resolve-entity-audio-note {
     color: var(--text-muted);
