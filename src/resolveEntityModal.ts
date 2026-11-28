@@ -328,12 +328,12 @@ export class ResolveEntityModal extends Modal {
                 };
 
                 // Always available once a note is linked (manual links most need it), but kept to a
-                // small "as …" button beside the note so it adds no extra row.
+                // small display button beside the note so it adds no extra row.
                 const displayNameButton = linkRow.createEl("button", {
                     cls: "resolve-entity-display-name-button",
                     attr: { type: "button", "aria-haspopup": "menu", title: "Display as" },
                 });
-                displayNameButton.createSpan({ text: "as", cls: "resolve-entity-display-name-label" });
+                const displayNamePrefix = displayNameButton.createSpan({ text: "as", cls: "resolve-entity-display-name-label" });
                 const displayNameText = displayNameButton.createSpan({ cls: "resolve-entity-display-name-text" });
                 setIcon(displayNameButton.createSpan({ cls: "resolve-entity-display-name-chevron" }), "chevron-down");
 
@@ -366,6 +366,7 @@ export class ResolveEntityModal extends Modal {
                     }
 
                     displayNameButton.hidden = false;
+                    displayNamePrefix.hidden = choice.kind === "automatic";
                     switch (choice.kind) {
                         case "transcript":
                             showDisplayChoice("transcript text");
@@ -379,15 +380,12 @@ export class ResolveEntityModal extends Modal {
                             break;
                         case "automatic": {
                             const corrected = correctedName(names);
-                            if (corrected !== null) {
-                                // Same behaviour as before: automatic, resolved per mention when linking.
-                                this.displayChoices[idx] = { kind: "automatic" };
-                                showDisplayChoice(corrected);
-                            } else {
-                                const fallback = names[1] ?? names[0];
-                                this.displayChoices[idx] = { kind: "automatic", fallback };
-                                showDisplayChoice(fallback);
-                            }
+                            // Automatic display still resolves each mention when linking.
+                            this.displayChoices[idx] = corrected !== null
+                                ? { kind: "automatic" }
+                                : { kind: "automatic", fallback: names[1] ?? names[0] };
+                            showDisplayChoice("Auto");
+                            displayNameButton.setAttribute("aria-label", "Display as: Automatic");
                             break;
                         }
                     }
@@ -405,9 +403,13 @@ export class ResolveEntityModal extends Modal {
                     const names = this.getFileDisplayNames(file);
                     const [title, ...aliases] = names;
                     const choice = this.displayChoices[idx];
-                    const selectedName = choice.kind === "automatic" ? choice.fallback ?? correctedName(names) ?? undefined
-                        : choice.kind === "name" ? choice.name : undefined;
+                    const selectedName = choice.kind === "name" ? choice.name : undefined;
                     const menu = new Menu();
+                    menu.addItem((item) => item
+                        .setTitle("Automatic")
+                        .setIcon("settings-2")
+                        .setChecked(choice.kind === "automatic")
+                        .onClick(() => setDisplayChoice({ kind: "automatic" })));
                     menu.addItem((item) => item
                         .setTitle("Use transcript text")
                         .setIcon("quote")
