@@ -188,6 +188,10 @@
         min-width: 0;
 
         &[hidden] { display: none; }
+
+        &.is-auto-preview .resolve-entity-display-name-text {
+            max-width: 12ch;
+        }
     }
 
     .resolve-entity-display-name-text {

@@ -298,6 +298,10 @@ export function tryCorrectSpelling(rawDisplayName: string, displayNames: string[
     return bestMatch?.candidateEncoding?.displayName ?? null;
 }
 
+export function resolveAutomaticDisplayName(surfaceText: string, displayNames: string[], fallback?: string): string {
+    return tryCorrectSpelling(surfaceText, displayNames) ?? fallback ?? surfaceText;
+}
+
 /**
  * The name on the suggested note that made it a candidate, from the phonetic match. Undefined for
  * no suggestion or a semantic match, where no single name is responsible.
@@ -1286,7 +1290,7 @@ Return the best matching candidate ID, or "none" if no candidate is appropriate.
 
         const displayNames = [targetName, ...(sel.selectedFile?.aliases ?? sel.newFile?.aliases ?? [])];
         const fallback = choice?.kind === "automatic" ? choice.fallback : sel.newFile?.aliases?.[0];
-        return tryCorrectSpelling(surfaceText, displayNames) ?? fallback ?? surfaceText;
+        return resolveAutomaticDisplayName(surfaceText, displayNames, fallback);
     }
 
     // TODO: Make it parameterizable whether we link all occurrences or only the first occurrence per line for each entity

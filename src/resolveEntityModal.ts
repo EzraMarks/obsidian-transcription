@@ -1,7 +1,7 @@
 import { App, Modal, Notice, TFile, FuzzySuggestModal, TextComponent, FuzzyMatch, Menu, setIcon } from "obsidian";
 import { SelectionConfidence } from "./engines/selectionConfidence";
 import type { AudioNotice, EntityFileSelection, LinkDisplayChoice } from "./engines/autoWikilinkEngine";
-import { tryCorrectSpelling } from "./engines/autoWikilinkEngine";
+import { resolveAutomaticDisplayName, tryCorrectSpelling } from "./engines/autoWikilinkEngine";
 import { EnrichedFile, UtilsEngine } from "./engines/utilsEngine";
 import type { SuspendedSelection } from "./engines/autoWikilinkEngine";
 import type { ReviewChoice } from "./runLog";
@@ -366,7 +366,10 @@ export class ResolveEntityModal extends Modal {
                     }
 
                     displayNameButton.hidden = false;
-                    displayNamePrefix.hidden = choice.kind === "automatic";
+                    displayNamePrefix.hidden = false;
+                    displayNamePrefix.setText("as");
+                    displayNameButton.removeClass("is-auto-preview");
+                    displayNameButton.title = "Display as";
                     switch (choice.kind) {
                         case "transcript":
                             showDisplayChoice("transcript text");
@@ -379,13 +382,25 @@ export class ResolveEntityModal extends Modal {
                             showDisplayChoice("new alias", true);
                             break;
                         case "automatic": {
-                            const corrected = correctedName(names);
-                            // Automatic display still resolves each mention when linking.
-                            this.displayChoices[idx] = corrected !== null
-                                ? { kind: "automatic" }
-                                : { kind: "automatic", fallback: names[1] ?? names[0] };
-                            showDisplayChoice("Auto");
-                            displayNameButton.setAttribute("aria-label", "Display as: Automatic");
+                            const fallback = correctedName(names) === null ? names[1] ?? names[0] : undefined;
+                            this.displayChoices[idx] = { kind: "automatic", fallback };
+                            const { occurrences } = entitySel.entityWithFileCandidates.entity;
+                            const changedNames = new Set<string>();
+                            for (const { displayName } of occurrences) {
+                                const resolved = resolveAutomaticDisplayName(displayName, names, fallback);
+                                if (resolved !== displayName) changedNames.add(resolved);
+                            }
+
+                            displayNamePrefix.hidden = changedNames.size === 0;
+                            displayNamePrefix.setText("Auto →");
+                            displayNameButton.toggleClass("is-auto-preview", changedNames.size > 0);
+                            const preview = [...changedNames];
+                            const label = preview.length === 0 ? "Auto" : preview.length === 1 ? preview[0] : `${preview.length} names`;
+                            showDisplayChoice(label);
+                            const description = preview.length === 0 ? "Automatic display · Keeps transcript wording"
+                                : `Automatic display · Changes wording to ${preview.join(", ")}`;
+                            displayNameButton.title = description;
+                            displayNameButton.setAttribute("aria-label", description);
                             break;
                         }
                     }
