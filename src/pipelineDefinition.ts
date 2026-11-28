@@ -80,6 +80,8 @@ export interface AutoWikilinkPipelineStep extends BasePipelineStep {
     type: "auto_wikilink";
     entity_types: AutoWikilinkEntityType[];
     input: string;
+    /** Optional OpenAI model for entity tagging. Omitted: the plugin default (currently gpt-6-luna). */
+    tagging_model?: string;
 }
 
 export interface BasePipelineStep {

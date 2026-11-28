@@ -121,6 +121,8 @@ steps:
 
 This will scan your `Tags/` and `General/Projects/` folders and convert recognized terms into Obsidian links.
 
+Entity tagging uses `gpt-6-luna` by default. Set `tagging_model: <model>` on the `auto_wikilink` step to use another OpenAI chat model. The pipeline bypasses entity linking and logs a notice if tagging changes the transcript after tags are removed.
+
 This step makes use of both the "aliases" frontmatter property, as well as the "misspellings" frontmatter property. Populating the "misspellings" list in frontmatter is a great way to improve accuracy for linking to entities that are often misspelled with automatic transcription, such as people's names.
 
 ### Optional: Check Unclear Audio
@@ -193,6 +195,16 @@ top-level note is empty.
    suggestion, and final choice to distinguish tagging, lookup, and selection.
 
        node scripts/read-run-logs.mjs "<run.json>" --step journal_cleanup
+
+   Each feedback entry shows the decision it is about (outcome, suggested and chosen note,
+   confidence) and `traceArgs` for the focused reader. The trace prints one entity's mentions, candidates,
+   decision, paused choices and its own selection call with the model's reasoning. It also lists
+   the step's other model calls by index, without the step's transcripts:
+
+       node scripts/read-run-logs.mjs "<run.json>" --step make_links --entity "<name>"
+
+   No selection call means the entity had zero or one candidate (one is suggested without asking a
+   model), or the log predates per-entity call names.
 
 3. Use timings, outcome counts, and audio-gap diagnostics to check how often a reported behavior
    occurs. An ignored match can be intentional. A disagreement between transcription passes does

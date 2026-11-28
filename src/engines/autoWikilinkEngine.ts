@@ -1,5 +1,5 @@
 import { SerialQueue } from "../serialQueue";
-import { TFile, Vault, App } from "obsidian";
+import { TFile, Vault, App, Notice } from "obsidian";
 import { TranscriptionSettings } from "src/settings";
 import { StatusBar } from "../status";
 import levenshtein from "js-levenshtein";
@@ -14,6 +14,7 @@ import { classifyLinkDecision, recorderFor } from "../runLog";
 import type { ModelCallRecorder, ReviewChoice, RunLog, StepLog } from "../runLog";
 
 import { MatchStrategy } from "src/pipelineDefinition";
+import { candidateDetails, candidateSelectionSystemPrompt, candidateSelectionUserPrompt, describeMatchedName } from "./candidateSelectionPrompt";
 
 /** An entity type with its associated candidate files */
 export interface EntityTypeConfig {
@@ -37,6 +38,25 @@ export interface ExtractedEntity {
     occurrences: EntityOccurrence[];
 }
 
+/** Entity tagging model when a step sets no `tagging_model`. */
+export const DEFAULT_TAGGING_MODEL = "gpt-6-luna";
+
+/** Use provider defaults for overrides that need different sampling or reasoning settings. */
+export function taggingRequestOptions(model: string): { model: string; temperature?: number; reasoningEffort?: "none" } {
+    if (model === DEFAULT_TAGGING_MODEL || model.startsWith(DEFAULT_TAGGING_MODEL + "-")) return { model, reasoningEffort: "none" };
+    if (model === "gpt-4.1") return { model, temperature: 0 };
+    return { model };
+}
+
+/**
+ * True if removing the tags the linker understands gives back the input (ignoring the outer
+ * whitespace the API client trims). Changed words, dropped audio-gap tags, or tags the linker
+ * would leave as raw markup all fail.
+ */
+export function taggingPreservedText(input: string, tagged: string): boolean {
+    return tagged.replace(/<entity id="(.*?)" type="(.*?)">(.*?)<\/entity>/g, "$3").trim() === input.trim();
+}
+
 function logFile({ file, aliases, misspellings, phoneticEncodings }: EnrichedFile) {
     return { path: file.path, basename: file.basename, modifiedAt: file.stat.mtime, aliases, misspellings, phoneticEncodings };
 }
@@ -52,6 +72,15 @@ export interface FileCandidate {
     enrichedFile: EnrichedFile;
     /** Present for phonetic candidates; absent for semantic candidates */
     matchedPhoneticEncoding?: PhoneticMatch;
+}
+
+interface SelectionCandidateContext extends FileCandidate {
+    candidateId: string;
+    backlinkCount: number;
+    daysSinceLastBacklinkEdit: number;
+    dateLastModified: string;
+    sampleOccurrences: EntityOccurrence[];
+    bodyPreview: string;
 }
 
 /** All matching file candidates for one entity */
@@ -280,11 +309,17 @@ export class AutoWikilinkEngine {
     private static readonly SEMANTIC_MAX_BATCHES = 2;
 
     /** Main entry point: applies auto-wikilinks to the given text */
-    async applyAutoWikilink(input: string, entityTypes: EntityTypeConfig[], runLog?: RunLog, loggedStep?: StepLog, signal?: AbortSignal, batchReviewLabel?: BatchReviewLabel, audioNotice?: AudioNotice): Promise<string> {
+    async applyAutoWikilink(input: string, entityTypes: EntityTypeConfig[], runLog?: RunLog, loggedStep?: StepLog, signal?: AbortSignal, batchReviewLabel?: BatchReviewLabel, audioNotice?: AudioNotice, options: { taggingModel?: string } = {}): Promise<string> {
         const record = recorderFor(loggedStep);
 
-        // Tag all entity types in one LLM call
-        const taggedText = await this.generateTaggedText(input, entityTypes, record);
+        // Tag all entity types in one LLM call. The tagger may only add tags: if removing them does not
+        // give back the input, its text is discarded so the journal keeps the transcript as written.
+        const taggedText = await this.generateTaggedText(input, entityTypes, record, options.taggingModel);
+        if (!taggingPreservedText(input, taggedText)) {
+            if (loggedStep) loggedStep.details = { ...loggedStep.details, taggingRejected: "text_changed" };
+            new Notice("Entity tagging changed the transcript text, so no links were added for this entry.", 10 * 1000);
+            return input;
+        }
 
         // Extract entities from the tagged text (each entity now carries its type).
         // The tagger's exact prompts and raw response are in loggedStep.modelCalls (purpose "entity_tagging").
@@ -376,7 +411,8 @@ export class AutoWikilinkEngine {
                     candidates,
                 };
 
-                const { selectedFile, confidence } = await this.selectFromNarrowed(item.entity, candidates, record);
+                const { selectedFile, confidence } = await this.selectFromNarrowed(
+                    item.entity, candidates, item.needsLlmNarrowing ? "semantic" : "phonetic", record);
 
                 return { entityWithFileCandidates, selectedFile, confidence };
             }),
@@ -534,7 +570,8 @@ export class AutoWikilinkEngine {
     /**
      * Tag entities in the text with <entity id="Canonical Name" type="...">...</entity>
      */
-    async generateTaggedText(input: string, entityTypes: EntityTypeConfig[], record?: ModelCallRecorder): Promise<string> {
+    /** `model` omitted uses `DEFAULT_TAGGING_MODEL`. */
+    async generateTaggedText(input: string, entityTypes: EntityTypeConfig[], record?: ModelCallRecorder, model = DEFAULT_TAGGING_MODEL): Promise<string> {
         const typeNames = entityTypes.map((et) => et.type);
         const typeList = typeNames.map((t) => `"${t}"`).join(", ");
         const typeDescriptions = entityTypes
@@ -572,7 +609,7 @@ export class AutoWikilinkEngine {
         const response = await this.utilsEngine.callOpenAI({
             systemPrompt,
             userPrompt,
-            temperature: 0,
+            ...taggingRequestOptions(model),
             record,
             purpose: "entity_tagging",
         });
@@ -880,6 +917,7 @@ export class AutoWikilinkEngine {
     private async selectFromNarrowed(
         entity: ExtractedEntity,
         narrowed: FileCandidate[],
+        matchStrategy: MatchStrategy,
         record?: ModelCallRecorder,
     ): Promise<{ selectedFile: EnrichedFile | undefined; confidence: SelectionConfidence }> {
         if (narrowed.length === 0) {
@@ -888,7 +926,7 @@ export class AutoWikilinkEngine {
         if (narrowed.length === 1) {
             return { selectedFile: narrowed[0].enrichedFile, confidence: SelectionConfidence.Likely };
         }
-        const { candidate, confidence } = await this.selectFromFinalCandidates(entity, narrowed, record);
+        const { candidate, confidence } = await this.selectFromFinalCandidates(entity, narrowed, matchStrategy, record);
         return {
             selectedFile: candidate?.enrichedFile,
             confidence: candidate ? confidence : SelectionConfidence.Unmatched,
@@ -921,9 +959,91 @@ export class AutoWikilinkEngine {
      */
     private static readonly MAX_FINAL_CANDIDATES = 10;
 
+    /** Original selection system prompt, unchanged from before the shared prompt; used for non-person types. */
+    private legacySelectionSystemPrompt(entity: ExtractedEntity): string {
+        return `
+You are matching a named entity from a speech transcription to an existing profile in a personal knowledge base.
+
+## Key Context
+- The input text is transcribed speech.
+- Entity type: ${entity.type}
+- For **proper nouns** (people, places, bands, etc.), transcribed names may be phonetic approximations (e.g. "Rhea" → "Riya", "Shawn" → "Sean"). Candidates have been pre-filtered by phonetic similarity.
+- For **descriptive names** (projects, topics, events, etc.), the speaker may paraphrase or use a casual description instead of the exact title (e.g. "Bedroom Shelf Project" → "Building Shelves for Sleep Room"). Candidates have been pre-filtered by semantic similarity.
+
+## How to Decide
+
+1. **Name plausibility**: Could the transcribed name plausibly refer to the candidate? For proper nouns, this means phonetic similarity. For descriptive names, this means overlapping concepts or synonymous descriptions. This is necessary but not sufficient.
+
+2. **Disambiguate using context and activity together**:
+   - **Contextual fit** is the strongest disambiguation signal. Look at who else is mentioned nearby, what topics are being discussed, and what setting is described. Compare this to each candidate's sample occurrences and body preview. If the transcription mentions "Sophia" and one candidate always appears alongside Sophia while another never does, that's decisive — pick the contextual match regardless of activity levels.
+   - **Activity and recency** are the best tiebreaker when context is ambiguous or absent. A candidate referenced dozens of times in recent weeks is far more likely to appear than one mentioned once months ago. When you can't tell from context which candidate is correct, prefer the more actively referenced one.
+   - In short: context *overrides* activity when it points clearly to one candidate, but activity *breaks ties* when context is thin or inconclusive.
+
+3. **Ruling candidates out**: Actively consider reasons a candidate might be the *wrong* match — different social context, mismatched domain, or the text implying something new or unfamiliar. If the text suggests a first encounter or a context that contradicts all candidates, select "none".
+
+## Confidence Levels
+- "certain": The name matches AND context clearly identifies the candidate (e.g. surrounding people or topics match the candidate's known associations), OR only one candidate exists and it has strong activity.
+- "likely": The name matches and activity is strong but context is thin, OR context provides a reasonable but not decisive signal.
+- "uncertain": The match is speculative — the name is a stretch, multiple candidates have similar activity and context, or context is contradictory.
+
+Select "none" (not a confidence level — return selectedCandidateId: "none") when:
+- No candidate's name plausibly matches (by sound or meaning)
+- The text implies something new or unknown
+- All candidates' contexts clearly conflict with the transcription context
+        `.trim();
+    }
+
+    /** Original selection user prompt, unchanged from before the shared prompt; used for non-person types. */
+    private legacySelectionUserPrompt(entity: ExtractedEntity, enrichedCandidates: SelectionCandidateContext[]): string {
+        return `
+## Entity to Match
+Name in transcription: "${entity.canonicalName}" (this spelling comes from speech-to-text and may be badly garbled — do NOT rely on spelling similarity to match)
+Type: ${entity.type}
+
+### Occurrences in transcription:
+${entity.occurrences.map((occ, idx) =>
+            `${idx + 1}. ${occ.header ? `[Under heading: ${occ.header}] ` : ""}${occ.sentence}`
+        ).join("\n")}
+
+---
+
+## Candidates
+
+${enrichedCandidates.map((candidate) => {
+            const lastActiveDays = Math.min(
+                (Date.now() - new Date(candidate.dateLastModified).getTime()) / (1000 * 60 * 60 * 24),
+                candidate.daysSinceLastBacklinkEdit,
+            );
+            const lastActiveString = lastActiveDays === Infinity
+                ? "Never"
+                : `${lastActiveDays.toFixed(0)} days ago`;
+
+            const occurrences = candidate.sampleOccurrences
+                .map((occ, i) =>
+                    `  ${i + 1}. ${occ.header ? `[${occ.header}] ` : ""}${occ.sentence}`
+                ).join("\n");
+
+            return `### ${candidate.candidateId}
+Known names: ${this.getMatchingNamesForFile(candidate.enrichedFile).join(", ")}
+Mentions: ${candidate.backlinkCount} | Last active: ${lastActiveString}
+
+Body preview:
+${candidate.bodyPreview ? candidate.bodyPreview.split("\n").map((l: string) => `> ${l}`).join("\n") : "> (empty)"}
+
+Sample occurrences:
+${occurrences || "  (none)"}`;
+        }).join("\n\n")}
+
+---
+
+Return the best matching candidate ID, or "none" if no candidate is appropriate.
+        `.trim();
+    }
+
     private async selectFromFinalCandidates(
         entity: ExtractedEntity,
         candidates: FileCandidate[],
+        matchStrategy: MatchStrategy,
         record?: ModelCallRecorder,
     ): Promise<{ candidate: FileCandidate | undefined; confidence: SelectionConfidence }> {
         // Pre-fetch backlinks for all candidates once — reused for both sorting and enrichment
@@ -975,85 +1095,40 @@ export class AutoWikilinkEngine {
         );
 
         // Build a map from candidateId to enrichedCandidate for easy lookup
-        const candidateIdToCandidate = new Map<string, any>();
+        const candidateIdToCandidate = new Map<string, SelectionCandidateContext>();
         for (const candidate of enrichedCandidates) {
             candidateIdToCandidate.set(candidate.candidateId, candidate);
         }
 
-        const systemPrompt = `
-You are matching a named entity from a speech transcription to an existing profile in a personal knowledge base.
-
-## Key Context
-- The input text is transcribed speech.
-- Entity type: ${entity.type}
-- For **proper nouns** (people, places, bands, etc.), transcribed names may be phonetic approximations (e.g. "Rhea" → "Riya", "Shawn" → "Sean"). Candidates have been pre-filtered by phonetic similarity.
-- For **descriptive names** (projects, topics, events, etc.), the speaker may paraphrase or use a casual description instead of the exact title (e.g. "Bedroom Shelf Project" → "Building Shelves for Sleep Room"). Candidates have been pre-filtered by semantic similarity.
-
-## How to Decide
-
-1. **Name plausibility**: Could the transcribed name plausibly refer to the candidate? For proper nouns, this means phonetic similarity. For descriptive names, this means overlapping concepts or synonymous descriptions. This is necessary but not sufficient.
-
-2. **Disambiguate using context and activity together**:
-   - **Contextual fit** is the strongest disambiguation signal. Look at who else is mentioned nearby, what topics are being discussed, and what setting is described. Compare this to each candidate's sample occurrences and body preview. If the transcription mentions "Sophia" and one candidate always appears alongside Sophia while another never does, that's decisive — pick the contextual match regardless of activity levels.
-   - **Activity and recency** are the best tiebreaker when context is ambiguous or absent. A candidate referenced dozens of times in recent weeks is far more likely to appear than one mentioned once months ago. When you can't tell from context which candidate is correct, prefer the more actively referenced one.
-   - In short: context *overrides* activity when it points clearly to one candidate, but activity *breaks ties* when context is thin or inconclusive.
-
-3. **Ruling candidates out**: Actively consider reasons a candidate might be the *wrong* match — different social context, mismatched domain, or the text implying something new or unfamiliar. If the text suggests a first encounter or a context that contradicts all candidates, select "none".
-
-## Confidence Levels
-- "certain": The name matches AND context clearly identifies the candidate (e.g. surrounding people or topics match the candidate's known associations), OR only one candidate exists and it has strong activity.
-- "likely": The name matches and activity is strong but context is thin, OR context provides a reasonable but not decisive signal.
-- "uncertain": The match is speculative — the name is a stretch, multiple candidates have similar activity and context, or context is contradictory.
-
-Select "none" (not a confidence level — return selectedCandidateId: "none") when:
-- No candidate's name plausibly matches (by sound or meaning)
-- The text implies something new or unknown
-- All candidates' contexts clearly conflict with the transcription context
-        `.trim();
-
-        const userPrompt = `
-## Entity to Match
-Name in transcription: "${entity.canonicalName}" (this spelling comes from speech-to-text and may be badly garbled — do NOT rely on spelling similarity to match)
-Type: ${entity.type}
-
-### Occurrences in transcription:
-${entity.occurrences.map((occ, idx) =>
-            `${idx + 1}. ${occ.header ? `[Under heading: ${occ.header}] ` : ""}${occ.sentence}`
-        ).join("\n")}
-
----
-
-## Candidates
-
-${enrichedCandidates.map((candidate) => {
-            const lastActiveDays = Math.min(
-                (Date.now() - new Date(candidate.dateLastModified).getTime()) / (1000 * 60 * 60 * 24),
-                candidate.daysSinceLastBacklinkEdit,
-            );
-            const lastActiveString = lastActiveDays === Infinity
-                ? "Never"
-                : `${lastActiveDays.toFixed(0)} days ago`;
-
-            const occurrences = candidate.sampleOccurrences
-                .map((occ, i) =>
-                    `  ${i + 1}. ${occ.header ? `[${occ.header}] ` : ""}${occ.sentence}`
-                ).join("\n");
-
-            return `### ${candidate.candidateId}
-Known names: ${this.getMatchingNamesForFile(candidate.enrichedFile).join(", ")}
-Mentions: ${candidate.backlinkCount} | Last active: ${lastActiveString}
-
-Body preview:
-${candidate.bodyPreview ? candidate.bodyPreview.split("\n").map((l: string) => `> ${l}`).join("\n") : "> (empty)"}
-
-Sample occurrences:
-${occurrences || "  (none)"}`;
-        }).join("\n\n")}
-
----
-
-Return the best matching candidate ID, or "none" if no candidate is appropriate.
-        `.trim();
+        // Only person selections use the shared prompt; other types keep the original prompt below.
+        const systemPrompt = entity.type === "person"
+            ? candidateSelectionSystemPrompt(matchStrategy)
+            : this.legacySelectionSystemPrompt(entity);
+        const userPrompt = entity.type !== "person"
+            ? this.legacySelectionUserPrompt(entity, enrichedCandidates)
+            : candidateSelectionUserPrompt({
+            type: entity.type,
+            occurrences: entity.occurrences,
+            candidates: enrichedCandidates.map((candidate) => {
+                const lastActiveDays = Math.min(
+                    (Date.now() - new Date(candidate.dateLastModified).getTime()) / (1000 * 60 * 60 * 24),
+                    candidate.daysSinceLastBacklinkEdit,
+                );
+                const { file, aliases, misspellings } = candidate.enrichedFile;
+                return {
+                    id: candidate.candidateId,
+                    title: file.basename,
+                    aliases: aliases ?? [],
+                    misspellings: misspellings ?? [],
+                    matchedBy: describeMatchedName(candidate.matchedPhoneticEncoding?.candidateEncoding.displayName,
+                        { basename: file.basename, aliases, misspellings }),
+                    mentions: candidate.backlinkCount,
+                    // A future date in frontmatter counts as active today.
+                    daysSinceActive: Number.isNaN(lastActiveDays) ? undefined : Math.max(0, Math.round(lastActiveDays)),
+                    details: candidateDetails(candidate.bodyPreview, candidate.sampleOccurrences),
+                };
+            }),
+        });
 
         console.log(`Select from final candidates AI system prompt for ${entity.canonicalName}:`, systemPrompt);
         console.log(`Select from final candidates AI user prompt for ${entity.canonicalName}:`, userPrompt);

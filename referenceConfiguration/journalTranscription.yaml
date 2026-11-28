@@ -61,6 +61,7 @@ steps:
 
     - name: make_links
       type: auto_wikilink
+      # tagging_model: gpt-4.1  # optional; omitted uses the plugin default (gpt-6-luna)
       entity_types:
           - type: person
             match_strategy: phonetic

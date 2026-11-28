@@ -426,7 +426,7 @@ describe("run log lifecycle through pause and resume", () => {
         expect(Object.keys(summary)[0]).toBe("note");
         const linkSummary = summary.steps.find((s: any) => s.name === "links").linkDecisions;
         expect(linkSummary.counts).toEqual({ left_unlinked: 1, wrong_note_corrected: 1 });
-        expect(linkSummary.feedback).toEqual([
+        expect(linkSummary.feedback).toMatchObject([
             { entity: "person", type: "person", note: "Generic word, not a name." },
             { entity: "Jon", type: "person", note: "I rarely talk about that Jon." },
         ]);

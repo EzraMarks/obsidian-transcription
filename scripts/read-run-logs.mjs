@@ -1,6 +1,6 @@
 import { readFile, readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
-import { extractStep, sortReports, summarizeRun, validateRun } from "./lib/runLogReport.mjs";
+import { extractEntityTrace, extractStep, sortReports, summarizeRun, validateRun } from "./lib/runLogReport.mjs";
 
 const USAGE = `Usage:
   node scripts/read-run-logs.mjs <run.json | logs-folder>
@@ -12,7 +12,14 @@ const USAGE = `Usage:
       Full step view for ONE explicitly selected run file: replayable input, output,
       details, and model calls. If the pipeline changed between pause and resume, it
       also shows the step definition used after resuming and both full definitions.
-      Contains private journal text and candidate data.`;
+      Contains private journal text and candidate data.
+
+  node scripts/read-run-logs.mjs <run.json> --step <name> --entity <name>
+      Focused trace of one entity in a link step: its mentions, suggestion, decision,
+      paused choices, candidate files, and its own selection call with the model's
+      reasoning. Other model calls are listed by index and purpose only; the step's
+      transcripts are omitted. Each feedback entry in the overview includes the trace arguments.
+      Contains private journal sentences and candidate data.`;
 
 const args = process.argv.slice(2);
 if (args.length === 0 || args.includes("--help") || args.includes("-h")) {
@@ -20,9 +27,20 @@ if (args.length === 0 || args.includes("--help") || args.includes("-h")) {
     process.exit(0);
 }
 
-const [target, option, stepName, ...extra] = args;
-if (extra.length || (option !== undefined && (option !== "--step" || !stepName))) {
-    console.error("Expected a run file or a folder, optionally followed by --step <name>.\n\n" + USAGE);
+const [target, ...rest] = args;
+const options = {};
+for (let i = 0; i < rest.length; i += 2) {
+    const [key, value] = [rest[i], rest[i + 1]];
+    if (!["--step", "--entity"].includes(key) || value === undefined || key in options) {
+        options.invalid = true;
+        break;
+    }
+    options[key] = value;
+}
+const stepName = options["--step"];
+const entityName = options["--entity"];
+if (options.invalid || (entityName !== undefined && !stepName)) {
+    console.error("Expected a run file or a folder, optionally followed by --step <name> [--entity <name>].\n\n" + USAGE);
     process.exit(1);
 }
 
@@ -38,7 +56,11 @@ try {
             throw new Error("--step needs one explicitly selected run file, not a folder. " +
                 "List the folder first, then pass the chosen run's .json path.");
         }
-        console.log(JSON.stringify(extractStep(await readRun(target), stepName, target), null, 2));
+        const run = await readRun(target);
+        const view = entityName !== undefined
+            ? extractEntityTrace(run, stepName, entityName, target)
+            : extractStep(run, stepName, target);
+        console.log(JSON.stringify(view, null, 2));
     } else {
         const sources = isDirectory
             ? (await readdir(target, { withFileTypes: true }))

@@ -4,7 +4,7 @@
  */
 import { describe, expect, it } from "vitest";
 // @ts-ignore -- plain ESM helper without type declarations
-import { extractStep, sortReports, summarizeLinkDecisions, summarizeRun, validateRun } from "../scripts/lib/runLogReport.mjs";
+import { extractEntityTrace, extractStep, sortReports, summarizeLinkDecisions, summarizeRun, validateRun } from "../scripts/lib/runLogReport.mjs";
 
 const PIPELINE = {
     steps: [
@@ -93,10 +93,15 @@ describe("summarizeRun (metadata view)", () => {
         details.reviewPauses = [{ at: "first", choices }, { at: "second", choices }];
         const summary = summarizeRun(run, "feedback.json");
         const links = summary.steps[1];
-        expect(links.linkDecisions.feedback).toEqual([{ entity: "Sam", type: "person", note: details.decisions[0].reviewNote }]);
-        expect(links.pausedReviewFeedback).toEqual([
-            { entity: "Jo", type: "person", note: "Check this match before linking.", at: "first" },
-        ]);
+        expect(links.linkDecisions.feedback).toEqual([{
+            entity: "Sam", type: "person", note: details.decisions[0].reviewNote, outcome: "accepted_suggestion",
+            suggestedPath: "People/Sam.md", chosenPath: "People/Sam.md",
+            traceArgs: ["feedback.json", "--step", "links", "--entity", "Sam"],
+        }]);
+        expect(links.pausedReviewFeedback).toEqual([{
+            entity: "Jo", type: "person", note: "Check this match before linking.", at: "first",
+            traceArgs: ["feedback.json", "--step", "links", "--entity", "Jo"],
+        }]);
         expect(sortReports([{ note: "", startedAt: "2026-11-30" }, summary])[0]).toBe(summary);
         details.decisions = undefined;
         const paused = summarizeRun(run, "paused.json");
@@ -174,5 +179,61 @@ describe("extractStep (single selected run)", () => {
         expect(unchanged.pipelineDefinitions.atResume).toBe(atResume);
 
         expect(summarizeRun(run, "a.json").pipelineChangedOnResume).toBe(true);
+    });
+});
+
+describe("extractEntityTrace (one entity in one link step)", () => {
+    function traceRun() {
+        const run = makeRun({ note: "n" });
+        const links = run.steps[1] as any;
+        links.details.taggedText = "PRIVATE TAGGED TEXT";
+        links.details.extractedEntities = [
+            { canonicalName: "Jon", type: "person", occurrences: [{ header: null, displayName: "John", sentence: "Saw <entity/> today." }] },
+            { canonicalName: "Sam", type: "person", occurrences: [{ header: null, displayName: "Sam", sentence: "PRIVATE OTHER SENTENCE" }] },
+        ];
+        links.details.suggestions = [{
+            entity: links.details.extractedEntities[0],
+            candidates: [{ path: "People/Jon A.md" }, { path: "People/Jon B.md" }],
+            suggestedPath: "People/Jon A.md", confidence: "likely",
+        }];
+        links.details.candidatePools = { person: [{ path: "People/Jon A.md" }, { path: "People/Jon B.md" }, { path: "People/PRIVATE.md" }] };
+        links.details.reviewPauses = [{ at: "t", choices: [{ entity: { canonicalName: "Jon", type: "person" }, userChoice: "link", reviewNote: "hm" }] }];
+        const narrowed = { results: [
+            { canonicalName: "Jon", matchingFilePaths: ["People/Jon A.md"] },
+            { canonicalName: "Sam", matchingFilePaths: ["PRIVATE"] },
+        ] };
+        links.modelCalls = [
+            { purpose: "entity_tagging", request: { text: "PRIVATE TAGGED TEXT" }, response: "PRIVATE", durationMs: 1 },
+            { purpose: "candidate_narrowing", request: { all: "PRIVATE POOL" }, response: JSON.stringify(narrowed), durationMs: 2 },
+            {
+                purpose: "candidate_selection:person:Jon", request: { prompt: "p" },
+                response: JSON.stringify({ reasoning: "context", selectedCandidateId: "candidate_1", confidence: "likely" }), durationMs: 3,
+            },
+            { purpose: "candidate_selection:person:Sam", request: { prompt: "PRIVATE" }, response: "{}", durationMs: 4 },
+        ];
+        return run;
+    }
+
+    it("returns only that entity's evidence, matched by surface form, and indexes other calls", () => {
+        const trace = extractEntityTrace(traceRun(), "links", "john", "a.json");
+        expect(JSON.stringify(trace)).not.toContain("PRIVATE");
+        expect(trace.entities).toHaveLength(1);
+        const [jon] = trace.entities;
+        expect(jon).toMatchObject({ entity: "Jon", type: "person", decision: { outcome: "wrong_note_corrected" } });
+        expect(jon.occurrences[0].sentence).toBe("Saw <entity/> today.");
+        expect(jon.candidateFiles.map((f: any) => f.path)).toEqual(["People/Jon A.md", "People/Jon B.md"]);
+        expect(jon.narrowing).toEqual([{ index: 1, durationMs: 2, matchingFilePaths: ["People/Jon A.md"] }]);
+        expect(jon.selectionCalls).toHaveLength(1);
+        expect(jon.selectionCalls[0]).toMatchObject({ index: 2, parsedResponse: { reasoning: "context" } });
+        expect(jon.pausedChoices).toEqual([{ at: "t", userChoice: "link", reviewNote: "hm" }]);
+        expect(jon.otherModelCalls.map((c: any) => c.purpose))
+            .toEqual(["entity_tagging", "candidate_narrowing", "candidate_selection:person:Sam"]);
+    });
+
+    it("explains a missing selection call and lists entities when the name is unknown", () => {
+        const run = traceRun();
+        (run.steps[1] as any).modelCalls = [];
+        expect(extractEntityTrace(run, "links", "Jon", "a.json").entities[0].selectionCallNote).toMatch(/one candidate/);
+        expect(() => extractEntityTrace(run, "links", "Nobody", "a.json")).toThrow(/Entities: Jon \(person\), Sam \(person\)/);
     });
 });

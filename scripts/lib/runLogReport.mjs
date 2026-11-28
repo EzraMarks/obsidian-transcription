@@ -63,9 +63,13 @@ export function summarizeLinkDecisions(decisions) {
         .sort((a, b) => OUTCOME_ORDER.indexOf(a.outcome) - OUTCOME_ORDER.indexOf(b.outcome))
         .map(describeDecision)
         .filter(Boolean);
+    // The decision each note was written about, so notes can be read without cross-referencing.
     const feedback = decisions
         .filter(d => typeof d.reviewNote === "string" && d.reviewNote.trim())
-        .map(d => ({ entity: d.entity, type: d.type, note: d.reviewNote }));
+        .map(d => ({
+            entity: d.entity, type: d.type, note: d.reviewNote, outcome: d.outcome,
+            suggestedPath: d.suggestedPath, suggestedConfidence: d.suggestedConfidence, chosenPath: d.chosenPath,
+        }));
     return feedback.length ? { counts, corrections, feedback } : { counts, corrections };
 }
 
@@ -82,6 +86,9 @@ function summarizePausedFeedback(pauses, finalFeedback) {
                 type: choice.entity?.type,
                 note: choice.reviewNote,
                 at: pause.at,
+                choice: choice.userChoice,
+                confidence: choice.confidence,
+                chosenPath: choice.chosenFilePath,
             };
             const key = feedbackKey(entry);
             if (seen.has(key)) continue;
@@ -111,6 +118,9 @@ export function summarizeRun(run, file) {
         steps: run.steps.map(step => {
             const decisions = decisionsOf(step);
             const linkDecisions = decisions ? summarizeLinkDecisions(decisions) : undefined;
+            const pausedReviewFeedback = summarizePausedFeedback(step.details?.reviewPauses, linkDecisions?.feedback);
+            // Each note carries the arguments for its focused trace.
+            const withTrace = entry => ({ ...entry, traceArgs: traceArgs(file, step.name, entry.entity) });
             return {
                 name: step.name,
                 type: step.type,
@@ -123,11 +133,19 @@ export function summarizeRun(run, file) {
                 modelCalls: Array.isArray(step.modelCalls) ? step.modelCalls.length : undefined,
                 reviewDurationMs: step.details?.reviewDurationMs,
                 reviewPauses: Array.isArray(step.details?.reviewPauses) ? step.details.reviewPauses.length : undefined,
-                linkDecisions,
-                pausedReviewFeedback: summarizePausedFeedback(step.details?.reviewPauses, linkDecisions?.feedback),
+                linkDecisions: linkDecisions?.feedback
+                    ? { ...linkDecisions, feedback: linkDecisions.feedback.map(withTrace) }
+                    : linkDecisions,
+                pausedReviewFeedback: pausedReviewFeedback?.map(withTrace),
             };
         }),
     };
+}
+
+/** Arguments for a focused trace. Keep recorded names and paths as data. */
+function traceArgs(file, stepName, entity) {
+    if (typeof file !== "string" || typeof entity !== "string") return undefined;
+    return [file, "--step", stepName, "--entity", entity];
 }
 
 /** Prioritize any handwritten feedback, then newest first. */
@@ -181,4 +199,91 @@ export function extractStep(run, stepName, file) {
         ...pipelineConfigFor(run, stepName),
         steps,
     };
+}
+
+const sameName = (a, b) => typeof a === "string" && typeof b === "string" && a.trim().toLowerCase() === b.trim().toLowerCase();
+
+function parseJson(text) {
+    try { return JSON.parse(text); } catch { return undefined; }
+}
+
+/**
+ * Focused view of one entity in one link step: its mentions, suggestion, decision, paused choices,
+ * its own selection call, and its row of the shared narrowing result. Omits the step's input,
+ * output, tagged text and full candidate pools; other model calls are only indexed.
+ * Matches the canonical name or any transcribed surface form, case-insensitively.
+ */
+export function extractEntityTrace(run, stepName, entityQuery, file) {
+    const { steps, ...header } = extractStep(run, stepName, file);
+    const traces = [];
+    const available = new Set();
+    steps.forEach(step => {
+        const details = step.details ?? {};
+        const decisions = decisionsOf(step) ?? [];
+        const extracted = Array.isArray(details.extractedEntities) ? details.extractedEntities : [];
+        const suggestions = Array.isArray(details.suggestions) ? details.suggestions : [];
+        const calls = Array.isArray(step.modelCalls) ? step.modelCalls : [];
+
+        // Entities as [name, type], from every place the log records them.
+        const entities = new Map();
+        const add = (name, type, forms = []) => {
+            if (typeof name !== "string") return;
+            available.add(name + " (" + type + ")");
+            if ([name, ...forms].some(n => sameName(n, entityQuery))) entities.set(name + "|||" + type, [name, type]);
+        };
+        for (const e of extracted) add(e.canonicalName, e.type, (e.occurrences ?? []).map(o => o.displayName));
+        for (const s of suggestions) add(s.entity?.canonicalName, s.entity?.type, (s.entity?.occurrences ?? []).map(o => o.displayName));
+        for (const d of decisions) add(d.entity, d.type, d.surfaceForms);
+        for (const pause of details.reviewPauses ?? []) {
+            for (const choice of pause.choices ?? []) {
+                add(choice.entity?.canonicalName, choice.entity?.type, (choice.entity?.occurrences ?? []).map(o => o.displayName));
+            }
+        }
+
+        for (const [name, type] of entities.values()) {
+            const is = (n, t) => n === name && t === type;
+            const suggestion = suggestions.find(s => is(s.entity?.canonicalName, s.entity?.type));
+            const decision = decisions.find(d => is(d.entity, d.type));
+            const paths = new Set([
+                ...(suggestion?.candidates ?? []).map(c => c.path),
+                suggestion?.suggestedPath, decision?.chosenPath,
+            ].filter(Boolean));
+            const pools = details.candidatePools && typeof details.candidatePools === "object" ? details.candidatePools : {};
+            const selectionCalls = [];
+            const narrowing = [];
+            calls.forEach((call, index) => {
+                if (call.purpose === "candidate_selection:" + type + ":" + name) {
+                    selectionCalls.push({ index, ...call, parsedResponse: parseJson(call.response) });
+                } else if (call.purpose === "candidate_narrowing") {
+                    const results = parseJson(call.response)?.results;
+                    const row = Array.isArray(results) ? results.find(r => r?.canonicalName === name) : undefined;
+                    if (row) narrowing.push({ index, durationMs: call.durationMs, matchingFilePaths: row.matchingFilePaths });
+                }
+            });
+            traces.push({
+                step: step.name,
+                entity: name,
+                type,
+                occurrences: extracted.find(e => is(e.canonicalName, e.type))?.occurrences ?? suggestion?.entity?.occurrences,
+                suggestion: suggestion && { ...suggestion, entity: undefined },
+                decision,
+                pausedChoices: (details.reviewPauses ?? []).flatMap(pause => (pause.choices ?? [])
+                    .filter(c => is(c.entity?.canonicalName, c.entity?.type))
+                    .map(c => ({ at: pause.at, ...c, entity: undefined }))),
+                candidateFiles: Array.isArray(pools[type]) ? pools[type].filter(f => paths.has(f?.path)) : undefined,
+                narrowing: narrowing.length ? narrowing : undefined,
+                selectionCalls,
+                selectionCallNote: selectionCalls.length ? undefined
+                    : "No selection call: zero or one candidate needs none, or the log predates per-entity call names.",
+                otherModelCalls: calls
+                    .map((call, index) => ({ index, purpose: call.purpose, durationMs: call.durationMs, errorType: call.errorType }))
+                    .filter(c => !selectionCalls.some(s => s.index === c.index)),
+            });
+        }
+    });
+    if (!traces.length) {
+        throw new Error("Entity " + JSON.stringify(entityQuery) + " is not in step " + JSON.stringify(stepName) +
+            ". Entities: " + ([...available].join(", ") || "(none recorded)"));
+    }
+    return { ...header, entities: traces };
 }

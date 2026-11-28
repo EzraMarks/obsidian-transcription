@@ -24,6 +24,7 @@ Start with the handwritten feedback. Use `node scripts/read-run-logs.mjs <logs-f
 Read the run-level `note`, `steps[].linkDecisions.feedback`, and `steps[].pausedReviewFeedback`, including
 comments on accepted or ignored choices. Summarize what the reviewer wanted changed before using
 counts or timing data. Trace each issue to the relevant step with `--step <name>` on a selected run.
+For a link comment, run the entry's `trace` command (`--step <name> --entity <name>`) rather than dumping the whole step.
 See [the log review guide](README.md#journal-transcription-run-logs) for raw fields and examples.
 Keep raw logs out of Git and external services. Use `tests/scratch/` for private fixtures and
 `npm run test:offline` for checks without live calls.

@@ -359,10 +359,15 @@ export class PipelineEngine {
                         files: et.files.flatMap((glob) => getFilesFromGlob(this.vault, glob, ["md"])),
                     };
                 });
+                if (step.tagging_model !== undefined && (typeof step.tagging_model !== "string" || !step.tagging_model.trim())) {
+                    throw new Error("auto_wikilink 'tagging_model' must be a non-empty model name when set.");
+                }
+                const taggingModel = step.tagging_model?.trim();
                 const input = he.decode(nunjucks.renderString(step.input, context));
                 if (loggedStep) {
                     loggedStep.input = {
                         text: input,
+                        ...(taggingModel ? { taggingModel } : {}),
                         entityTypes: entityTypes.map(({ files, ...config }) => ({
                             ...config, filePaths: files.map((f) => f.path),
                         })),
@@ -371,7 +376,7 @@ export class PipelineEngine {
                 // The unclear-audio summary rides along with the review the user already does.
                 const notice = this.noticeFor(audio);
                 try {
-                    const output = await this.autoWikilinkEngine.applyAutoWikilink(input, entityTypes, runLog, loggedStep, signal, batchReviewLabel, notice);
+                    const output = await this.autoWikilinkEngine.applyAutoWikilink(input, entityTypes, runLog, loggedStep, signal, batchReviewLabel, notice, { taggingModel });
                     const tagged = loggedStep?.details?.taggedText;
                     if (typeof tagged === "string") this.logAudioGapChanges(loggedStep, "audioGapLinking", [tagged], output, audio);
                     return output;
