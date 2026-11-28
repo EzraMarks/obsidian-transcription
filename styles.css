@@ -46,7 +46,7 @@
 /* Resolve Entity Modal */
 
 .resolve-entity-modal {
-    min-width: 620px;
+    min-width: min(620px, 100%);
 
     .resolve-entity-scroll {
         max-height: 520px;
@@ -138,8 +138,19 @@
         margin-top: var(--size-4-2);
     }
 
+    /* Linked note, then a compact "as …" display menu on the same line (wraps on narrow screens). */
+    .resolve-entity-link-row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: var(--size-4-2);
+    }
+
     .resolve-entity-choose-btn {
-        width: 100%;
+        flex: 1 1 12em;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
     }
 
     .resolve-entity-new-input {
@@ -155,8 +166,7 @@
         color: var(--text-muted);
     }
 
-    .resolve-entity-new-alias-row,
-    .resolve-entity-display-name-row {
+    .resolve-entity-new-alias-row {
         display: none;
         align-items: baseline;
         gap: var(--size-4-2);
@@ -169,33 +179,35 @@
         white-space: nowrap;
     }
 
-    .resolve-entity-display-name-field {
-        display: flex;
-        flex: 1;
-        flex-direction: column;
-        gap: var(--size-4-2);
-        min-width: 0;
-    }
-
     .resolve-entity-display-name-button {
         display: flex;
-        justify-content: space-between;
-        gap: var(--size-4-2);
+        align-items: center;
+        gap: var(--size-4-1);
+        flex: 0 1 auto;
+        max-width: 100%;
         min-width: 0;
-        width: 100%;
-        text-align: start;
 
-        > span:first-child {
-            overflow: hidden;
-            text-overflow: ellipsis;
-            white-space: nowrap;
-        }
+        &[hidden] { display: none; }
+    }
+
+    .resolve-entity-display-name-text {
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
     }
 
     .resolve-entity-display-name-chevron {
         display: flex;
         flex: none;
         color: var(--text-muted);
+        svg { width: var(--icon-xs, 14px); height: var(--icon-xs, 14px); }
+    }
+
+    .resolve-entity-file-area > .resolve-entity-new-alias-input {
+        display: block;
+        width: 100%;
+        margin-top: var(--size-4-2);
     }
 
     .resolve-entity-new-alias-input {
@@ -205,6 +217,52 @@
         &[hidden] { display: none; }
     }
 
+    /* Which name on the suggested note matched; a saved misspelling gets a dashed chip. */
+    .resolve-entity-match-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0 var(--size-4-1);
+        margin-top: var(--size-4-2);
+        font-size: var(--font-ui-smaller);
+        color: var(--text-muted);
+
+        &[hidden] { display: none; }
+    }
+
+    .resolve-entity-match-name { color: var(--text-normal); }
+
+    .resolve-entity-misspelling-chip {
+        padding: 0 var(--size-4-1);
+        border: 1px dashed var(--text-warning);
+        border-radius: var(--radius-s);
+        color: var(--text-warning);
+    }
+
+    .resolve-entity-match-row.is-pending-removal .resolve-entity-misspelling-chip {
+        text-decoration: line-through;
+        border-color: var(--text-faint);
+        color: var(--text-faint);
+    }
+
+    /* Small text buttons: Remove/Keep and More/Less context. */
+    .resolve-entity-match-action,
+    .resolve-entity-context-step {
+        background: none;
+        border: none;
+        box-shadow: none;
+        padding: var(--size-4-1) var(--size-2-2, 4px);
+        height: auto;
+        font-size: var(--font-ui-smaller);
+        color: var(--text-accent);
+        cursor: pointer;
+
+        &:hover { text-decoration: underline; background: none; }
+        &[hidden] { display: none; }
+    }
+
+    .resolve-entity-match-action { margin-left: auto; }
+
     .resolve-entity-context-panel {
         margin-top: var(--size-4-2);
         padding: var(--size-4-2) var(--size-4-3);
@@ -212,7 +270,45 @@
         border-radius: var(--radius-s);
         font-style: italic;
         font-size: var(--font-ui-smaller);
-        opacity: 0.85;
+        color: var(--text-muted);
+
+        /* Whole paragraphs read better upright, with the mentions still highlighted. */
+        &.is-expanded {
+            font-style: normal;
+            max-height: 18em;
+            overflow-y: auto;
+        }
+
+        strong { color: var(--text-normal); }
+    }
+
+    .resolve-entity-context-paragraph + .resolve-entity-context-paragraph,
+    .resolve-entity-context-heading + .resolve-entity-context-paragraph,
+    .resolve-entity-context-paragraph + .resolve-entity-context-heading {
+        margin-top: var(--size-4-2);
+    }
+
+    .resolve-entity-context-heading { font-weight: var(--font-semibold); }
+
+    .resolve-entity-context-gap {
+        text-align: center;
+        color: var(--text-faint);
+        margin: var(--size-4-1) 0;
+    }
+
+    .resolve-entity-context-actions {
+        display: flex;
+        justify-content: flex-end;
+        gap: var(--size-4-2);
+        margin-top: var(--size-4-1);
+
+        &[hidden] { display: none; }
+    }
+
+    /* Comfortable touch targets on phones. */
+    .is-mobile & .resolve-entity-match-action,
+    .is-mobile & .resolve-entity-context-step {
+        min-height: 32px;
     }
 
     .resolve-entity-controls {

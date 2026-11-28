@@ -14,6 +14,8 @@ import { classifyLinkDecision, recorderFor } from "../runLog";
 import type { ModelCallRecorder, ReviewChoice, RunLog, StepLog } from "../runLog";
 
 import { MatchStrategy } from "src/pipelineDefinition";
+import { removeSavedMisspelling, restoredPathAndName, uniqueRemovals } from "../linkReview";
+import type { MisspellingRemoval, SuggestionMatch } from "../linkReview";
 import { candidateDetails, candidateSelectionSystemPrompt, candidateSelectionUserPrompt, describeMatchedName } from "./candidateSelectionPrompt";
 
 /** An entity type with its associated candidate files */
@@ -110,6 +112,10 @@ export interface EntityFileSelection {
     /** Explicit human choice from the review dialog (set on apply, or restored on resume). */
     reviewChoice?: ReviewChoice;
     reviewNote?: string;
+    /** The suggested note and which of its names matched the transcript (phonetic matches only). */
+    suggestionMatch?: SuggestionMatch;
+    /** A saved misspelling the reviewer chose to remove; applied only with the rest of the review. */
+    removeMisspelling?: MisspellingRemoval;
 }
 
 export type LoggedSuggestion = {
@@ -148,6 +154,7 @@ export function buildLinkDecisions(selections: EntityFileSelection[], suggestion
             newFile: choice === "new" ? selection.newFile : undefined,
             displayChoice: selection.displayChoice,
             addMisspelling: selection.addMisspelling,
+            ...(selection.removeMisspelling ? { removedMisspelling: selection.removeMisspelling } : {}),
             ...classifyLinkDecision({ suggestedPath: suggestion?.suggestedPath, choice, chosenPath }),
         };
     });
@@ -171,6 +178,9 @@ export interface SuspendedSelection {
     addMisspelling?: boolean;
     displayChoice?: LinkDisplayChoice;
     newFileAlias?: string;
+    /** Absent in review state saved by older versions. */
+    suggestionMatch?: SuggestionMatch;
+    removeMisspelling?: MisspellingRemoval;
 }
 
 export type BatchReviewLabel = () => string;
@@ -286,6 +296,17 @@ export function tryCorrectSpelling(rawDisplayName: string, displayNames: string[
         Number.MAX_SAFE_INTEGER,
     );
     return bestMatch?.candidateEncoding?.displayName ?? null;
+}
+
+/**
+ * The name on the suggested note that made it a candidate, from the phonetic match. Undefined for
+ * no suggestion or a semantic match, where no single name is responsible.
+ */
+export function suggestionMatchFor(selectedFile: EnrichedFile | undefined, candidates: FileCandidate[]): SuggestionMatch | undefined {
+    if (!selectedFile) return undefined;
+    const path = selectedFile.file.path;
+    const name = candidates.find((c) => c.enrichedFile.file.path === path)?.matchedPhoneticEncoding?.candidateEncoding.displayName;
+    return name ? { path, name } : undefined;
 }
 
 export class AutoWikilinkEngine {
@@ -414,7 +435,7 @@ export class AutoWikilinkEngine {
                 const { selectedFile, confidence } = await this.selectFromNarrowed(
                     item.entity, candidates, item.needsLlmNarrowing ? "semantic" : "phonetic", record);
 
-                return { entityWithFileCandidates, selectedFile, confidence };
+                return { entityWithFileCandidates, selectedFile, confidence, suggestionMatch: suggestionMatchFor(selectedFile, candidates) };
             }),
         );
 
@@ -435,7 +456,8 @@ export class AutoWikilinkEngine {
             selections, allEnrichedFiles, fileTypeTags, taggedText, runLog, signal, batchReviewLabel, audioNotice,
         )));
 
-        // Persist any new transcription spellings as misspellings on the target files
+        // Persist the reviewer's name changes: removed misspellings first, then new misspellings and aliases.
+        await this.removeMisspellingsFromSelections(finalSelections);
         await this.updateMisspellingsFromSelections(finalSelections);
         await this.persistNewAliases(finalSelections);
 
@@ -486,6 +508,8 @@ export class AutoWikilinkEngine {
                 displayChoice: saved.displayChoice,
                 reviewChoice: saved.userChoice,
                 reviewNote: saved.reviewNote,
+                suggestionMatch: restoredPathAndName<SuggestionMatch>(saved.suggestionMatch),
+                removeMisspelling: restoredPathAndName<MisspellingRemoval>(saved.removeMisspelling),
             };
         });
 
@@ -493,6 +517,7 @@ export class AutoWikilinkEngine {
             selections, allEnrichedFiles, fileTypeTags, state.taggedText, state.runLog, signal, state.batchReviewLabel, audioNotice,
         )));
 
+        await this.removeMisspellingsFromSelections(finalSelections);
         await this.updateMisspellingsFromSelections(finalSelections);
         await this.persistNewAliases(finalSelections);
         return this.applyLinksToText(state.taggedText, finalSelections);
@@ -551,6 +576,7 @@ export class AutoWikilinkEngine {
                 note,
                 batchReviewLabel?.(),
                 audioNotice,
+                taggedText,
             ).open();
         });
 
@@ -1167,6 +1193,19 @@ Return the best matching candidate ID, or "none" if no candidate is appropriate.
                 : aiConfidence === "likely" ? SelectionConfidence.Likely
                     : SelectionConfidence.Uncertain;
         return { candidate: selectedCandidate, confidence };
+    }
+
+    /**
+     * Removes the saved misspellings the reviewer marked for removal. Reads each note's current
+     * frontmatter, so edits made while the review was open or paused are kept, and a misspelling
+     * already gone (or listed by several entities) is a no-op. A note that no longer exists is skipped.
+     */
+    private async removeMisspellingsFromSelections(selections: EntityFileSelection[]): Promise<void> {
+        for (const { path, name } of uniqueRemovals(selections.map((s) => s.removeMisspelling))) {
+            const file = this.app.vault.getFileByPath(path);
+            if (!file) continue;
+            await this.app.fileManager.processFrontMatter(file, (fm) => { removeSavedMisspelling(fm, name); });
+        }
     }
 
     /**

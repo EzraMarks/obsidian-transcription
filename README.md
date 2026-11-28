@@ -125,6 +125,8 @@ Entity tagging uses `gpt-6-luna` by default. Set `tagging_model: <model>` on the
 
 This step makes use of both the "aliases" frontmatter property, as well as the "misspellings" frontmatter property. Populating the "misspellings" list in frontmatter is a great way to improve accuracy for linking to entities that are often misspelled with automatic transcription, such as people's names.
 
+In the link review, **Context** shows short excerpts around each mention; **More context** reveals whole surrounding paragraphs (repeated mentions are shown once), and **Less context** steps back. When a suggestion came from a saved misspelling, the review says so and offers **Remove**. The removal is only a pending choice: **Keep** undoes it, pausing the review keeps it, and it is written to the note's frontmatter only when you apply the review. Next to the linked note, **as …** sets the link text (a note name, an alias, a new alias, or the transcript text).
+
 ### Optional: Check Unclear Audio
 
 Off by default. To turn it on, add `unclear_audio_review: true` to an `audio_transcription` step. Pipelines without it work exactly as before. In the reference pipeline (`referenceConfiguration/journalTranscription.yaml`), the line is already there, commented out.

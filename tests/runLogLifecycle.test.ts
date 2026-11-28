@@ -310,8 +310,12 @@ describe("run log lifecycle through pause and resume", () => {
         await runLog.save();
 
         // First review: the user makes choices, then closes the dialog (pause).
-        modalScript.push(([, selections, , , , , onSuspend, note]) => {
+        modalScript.push(([, selections, , , , , onSuspend, note, , , taggedText]) => {
             expect(note.value).toBe("");
+            expect(taggedText).toBe(TAGGED);
+            // The note's title "Jon" is what matched the transcript.
+            expect(selections.find((s: any) => s.entityWithFileCandidates.entity.canonicalName === "Jon").suggestionMatch)
+                .toEqual({ path: "People/Jon.md", name: "Jon" });
             note.value = "Draft feedback";
             onSuspend(selections.map((s: any) => {
                 const isJon = s.entityWithFileCandidates.entity.canonicalName === "Jon";
@@ -492,6 +496,91 @@ describe("run log lifecycle through pause and resume", () => {
         expect(output).toBe(expected);
         expect(env.app.fileManager.processFrontMatter).toHaveBeenCalledTimes(aliasWrites);
         expect(fetchCalls).toHaveLength(0);
+    });
+
+    it("removes a confirmed saved misspelling once, after resume, from the note's current frontmatter", async () => {
+        const env = buildEnv();
+        // The note's frontmatter as it is when the review is applied, including an edit made while paused.
+        const frontmatter: Record<string, Record<string, unknown>> = {
+            "People/Jon.md": { aliases: ["Jonathan"], misspellings: ["Jahn", "Jhon (added while paused)", "Jonny"] },
+        };
+        env.app.metadataCache.getFileCache = ((f: TFile) => ({ frontmatter: frontmatter[f.path] })) as any;
+        env.app.fileManager.processFrontMatter = vi.fn(async (f: TFile, fn: (fm: Record<string, unknown>) => void) => {
+            fn(frontmatter[f.path] ??= {});
+        }) as any;
+        const engine = new AutoWikilinkEngine({ ...DEFAULT_SETTINGS }, env.vault as any, null, env.app as any);
+        const saved = (canonicalName: string, extra: object) => ({
+            entity: { canonicalName, type: "person", occurrences: [] },
+            candidatePaths: ["People/Jon.md"],
+            confidence: SelectionConfidence.Likely,
+            userChoice: "ignore" as const,
+            ...extra,
+        });
+        const state: SuspendedPipelineState = {
+            parentFilePath: env.journal.path,
+            pipelineFilePath: env.pipelineFile.path,
+            autoWikilinkStepName: "links",
+            taggedText: '<entity id="Jahn" type="person">Jahn</entity> and <entity id="jahn" type="person">jahn</entity> and <entity id="Old" type="person">Old</entity>.',
+            selections: [
+                saved("Jahn", { suggestionMatch: { path: "People/Jon.md", name: "Jahn" }, removeMisspelling: { path: "People/Jon.md", name: "Jahn" } }),
+                // A second entity marking the same misspelling (different case) applies once.
+                saved("jahn", { removeMisspelling: { path: "People/Jon.md", name: "jahn" } }),
+                // Saved by an older version: no new fields; a malformed value is ignored.
+                saved("Old", { removeMisspelling: { path: 7 } as any }),
+            ],
+            fileTypeTags: {},
+            scopedContext: {},
+            suspendedAt: Date.now(),
+        };
+        modalScript.push(([, selections, , , , onComplete, , , , , taggedText]) => {
+            expect(taggedText).toBe(state.taggedText);
+            expect(selections[0].suggestionMatch).toEqual({ path: "People/Jon.md", name: "Jahn" });
+            expect(selections[0].removeMisspelling).toEqual({ path: "People/Jon.md", name: "Jahn" });
+            expect(selections[2].suggestionMatch).toBeUndefined();
+            expect(selections[2].removeMisspelling).toBeUndefined();
+            onComplete(selections);
+        });
+
+        const loggedStep = { details: {} } as any;
+        const output = await engine.resumeAutoWikilink(state, loggedStep);
+
+        expect(output).toBe("Jahn and jahn and Old.");
+        expect(env.app.fileManager.processFrontMatter).toHaveBeenCalledTimes(1);
+        expect(frontmatter["People/Jon.md"]).toEqual({ aliases: ["Jonathan"], misspellings: ["Jhon (added while paused)", "Jonny"] });
+        expect(loggedStep.details.decisions[0].removedMisspelling).toEqual({ path: "People/Jon.md", name: "Jahn" });
+        expect(loggedStep.details.decisions[2]).not.toHaveProperty("removedMisspelling");
+    });
+
+    it("leaves saved misspellings alone when the review is paused or cancelled", async () => {
+        const env = buildEnv();
+        const engine = new AutoWikilinkEngine({ ...DEFAULT_SETTINGS }, env.vault as any, null, env.app as any);
+        const state: SuspendedPipelineState = {
+            parentFilePath: env.journal.path,
+            pipelineFilePath: env.pipelineFile.path,
+            autoWikilinkStepName: "links",
+            taggedText: '<entity id="Jahn" type="person">Jahn</entity>.',
+            selections: [{
+                entity: { canonicalName: "Jahn", type: "person", occurrences: [] },
+                candidatePaths: ["People/Jon.md"],
+                confidence: SelectionConfidence.Likely,
+                userChoice: "ignore",
+                removeMisspelling: { path: "People/Jon.md", name: "Jahn" },
+            }],
+            fileTypeTags: {},
+            scopedContext: {},
+            suspendedAt: Date.now(),
+        };
+        modalScript.push(([, selections, , , , , onSuspend]) => onSuspend(selections.map((s: any) => ({
+            entity: s.entityWithFileCandidates.entity, candidatePaths: [], confidence: s.confidence,
+            userChoice: "ignore", removeMisspelling: s.removeMisspelling,
+        }))));
+        const paused = await engine.resumeAutoWikilink(state).catch((e) => e);
+        expect(paused).toBeInstanceOf(UserSuspendedError);
+        expect(paused.selections[0].removeMisspelling).toEqual({ path: "People/Jon.md", name: "Jahn" });
+
+        modalScript.push(([, , , , , onComplete]) => onComplete(null));
+        await expect(engine.resumeAutoWikilink(state)).rejects.toBeInstanceOf(UserCancelledError);
+        expect(env.app.fileManager.processFrontMatter).not.toHaveBeenCalled();
     });
 
     it("keeps only safe error classes when a provider call fails", async () => {

@@ -5,6 +5,10 @@ import { tryCorrectSpelling } from "./engines/autoWikilinkEngine";
 import { EnrichedFile, UtilsEngine } from "./engines/utilsEngine";
 import type { SuspendedSelection } from "./engines/autoWikilinkEngine";
 import type { ReviewChoice } from "./runLog";
+import { excerptSegments, fullContextRadius, surroundingContext } from "./reviewContext";
+import type { ContextSegment } from "./reviewContext";
+import { matchedNameKind } from "./linkReview";
+import type { MisspellingRemoval } from "./linkReview";
 
 /**
  * @file
@@ -43,6 +47,8 @@ export class ResolveEntityModal extends Modal {
     /** null = toggle not shown (name already known); true/false = toggle shown + checked state */
     private misspellingToggles: (boolean | null)[] = [];
     private displayChoices: LinkDisplayChoice[];
+    /** Pending removal of the saved misspelling that matched, per entity. Applied only on Apply. */
+    private removals: (MisspellingRemoval | undefined)[];
 
     constructor(
         app: App,
@@ -56,6 +62,8 @@ export class ResolveEntityModal extends Modal {
         private readonly batchReviewLabel?: string,
         /** Unclear-audio summary for this recording, shown as one quiet line above the entities. */
         private readonly audioNotice?: AudioNotice,
+        /** The tagged transcript, for More context. Without it only the short excerpts are shown. */
+        private readonly taggedText?: string,
     ) {
         super(app);
         this.modalEl.addClass("resolve-entity-modal");
@@ -72,6 +80,7 @@ export class ResolveEntityModal extends Modal {
         this.selectedFiles = this.selections.map((s) => s.selectedFile?.file ?? null);
         this.newFileComponents = new Array(this.selections.length).fill(null);
         this.displayChoices = this.selections.map((s) => s.displayChoice ?? { kind: "automatic" });
+        this.removals = this.selections.map((s) => s.removeMisspelling);
     }
 
     onOpen(): void {
@@ -125,6 +134,8 @@ export class ResolveEntityModal extends Modal {
                 newFileAlias: userChoice === "new"
                     ? this.newFileAliasComponents[idx]?.getValue().trim() || undefined
                     : undefined,
+                suggestionMatch: sel.suggestionMatch,
+                removeMisspelling: this.removals[idx],
             };
         });
     }
@@ -188,28 +199,23 @@ export class ResolveEntityModal extends Modal {
                 const contextBtn = nameRow.createEl("button", { text: "Context" });
                 contextBtn.type = "button";
                 contextBtn.addClass("resolve-entity-context-btn");
+                contextBtn.setAttribute("aria-expanded", "false");
 
                 // Context panel — directly below the name row, above the action controls
                 const contextPanel = container.createDiv("resolve-entity-context-panel");
                 contextPanel.style.display = "none";
-
-                const examples = entitySel.entityWithFileCandidates.entity.occurrences;
-                examples.forEach((occ) => {
-                    const div = contextPanel.createDiv();
-                    const parts = `…${occ.sentence.trim()}…`.split("<entity/>");
-                    parts.forEach((part, i) => {
-                        div.appendText(part);
-                        if (i < parts.length - 1) {
-                            div.createEl("strong", { text: occ.displayName });
-                        }
-                    });
-                });
+                contextPanel.id = `resolve-entity-context-${idx}`;
+                contextBtn.setAttribute("aria-controls", contextPanel.id);
+                const showShortContext = this.renderContext(contextPanel, entitySel);
 
                 contextBtn.onclick = (e) => {
                     e.preventDefault();
                     const isHidden = contextPanel.style.display === "none";
+                    // Each opening starts from the short excerpts.
+                    if (isHidden) showShortContext();
                     contextPanel.style.display = isHidden ? "block" : "none";
                     contextBtn.setText(isHidden ? "Hide context" : "Context");
+                    contextBtn.setAttribute("aria-expanded", String(isHidden));
                 };
 
                 // Hidden radios — carry the form value; segments drive them
@@ -254,7 +260,14 @@ export class ResolveEntityModal extends Modal {
                 // File detail area — shown below segments when Link or New is active
                 const fileArea = container.createDiv("resolve-entity-file-area");
 
-                const chooseButton = fileArea.createEl("button", {
+                // Which name on the suggested note matched, below the note it explains.
+                const matchRow = container.createDiv("resolve-entity-match-row");
+                const updateMatch = this.renderMatch(matchRow, entitySel, idx,
+                    () => linkRadio.checked && this.selectedFiles[idx]?.path === entitySel.suggestionMatch?.path);
+
+                // One row: the linked note, then a compact "as …" menu for the link text.
+                const linkRow = fileArea.createDiv("resolve-entity-link-row");
+                const chooseButton = linkRow.createEl("button", {
                     text: this.selectedFiles[idx]
                         ? `↗ ${this.selectedFiles[idx]?.basename}`
                         : "Choose file…",
@@ -314,20 +327,21 @@ export class ResolveEntityModal extends Modal {
                     }
                 };
 
-                const displayNameRow = fileArea.createDiv("resolve-entity-display-name-row");
-                displayNameRow.createSpan({ text: "Display as", cls: "resolve-entity-display-name-label" });
-                const displayNameField = displayNameRow.createDiv("resolve-entity-display-name-field");
-                const displayNameButton = displayNameField.createEl("button", {
+                // Always available once a note is linked (manual links most need it), but kept to a
+                // small "as …" button beside the note so it adds no extra row.
+                const displayNameButton = linkRow.createEl("button", {
                     cls: "resolve-entity-display-name-button",
-                    attr: { type: "button", "aria-haspopup": "menu" },
+                    attr: { type: "button", "aria-haspopup": "menu", title: "Display as" },
                 });
-                const displayNameText = displayNameButton.createSpan();
+                displayNameButton.createSpan({ text: "as", cls: "resolve-entity-display-name-label" });
+                const displayNameText = displayNameButton.createSpan({ cls: "resolve-entity-display-name-text" });
                 setIcon(displayNameButton.createSpan({ cls: "resolve-entity-display-name-chevron" }), "chevron-down");
 
-                const newAliasInput = displayNameField.createEl("input", {
+                const newAliasInput = fileArea.createEl("input", {
                     cls: "resolve-entity-new-alias-input",
                     attr: { type: "text", placeholder: "New alias…", "aria-label": "New alias" },
                 });
+                linkRow.insertAdjacentElement("afterend", newAliasInput);
                 newAliasInput.oninput = () => {
                     this.displayChoices[idx] = { kind: "new-alias", name: newAliasInput.value.trim() };
                 };
@@ -338,32 +352,42 @@ export class ResolveEntityModal extends Modal {
                     newAliasInput.hidden = !editAlias;
                 };
 
+                // The name automatic display would use: the note name that sounds like the transcript.
+                const correctedName = (names: string[]) => tryCorrectSpelling(canonicalName, names);
+
                 const updateDisplayName = () => {
                     const file = this.selectedFiles[idx];
                     const names = file && linkRadio.checked ? this.getFileDisplayNames(file) : [];
                     const choice = this.displayChoices[idx];
-                    if (names.length === 0 || (choice.kind === "automatic" && tryCorrectSpelling(canonicalName, names) !== null)) {
-                        displayNameRow.style.display = "none";
-                        if (names.length > 0) this.displayChoices[idx] = { kind: "automatic" };
+                    if (names.length === 0) {
+                        displayNameButton.hidden = true;
+                        newAliasInput.hidden = true;
                         return;
                     }
 
-                    displayNameRow.style.display = "flex";
+                    displayNameButton.hidden = false;
                     switch (choice.kind) {
                         case "transcript":
-                            showDisplayChoice("Use transcript text");
+                            showDisplayChoice("transcript text");
                             break;
                         case "name":
                             showDisplayChoice(choice.name);
                             break;
                         case "new-alias":
                             newAliasInput.value = choice.name;
-                            showDisplayChoice("Add alias", true);
+                            showDisplayChoice("new alias", true);
                             break;
                         case "automatic": {
-                            const fallback = names[1] ?? names[0];
-                            this.displayChoices[idx] = { kind: "automatic", fallback };
-                            showDisplayChoice(fallback);
+                            const corrected = correctedName(names);
+                            if (corrected !== null) {
+                                // Same behaviour as before: automatic, resolved per mention when linking.
+                                this.displayChoices[idx] = { kind: "automatic" };
+                                showDisplayChoice(corrected);
+                            } else {
+                                const fallback = names[1] ?? names[0];
+                                this.displayChoices[idx] = { kind: "automatic", fallback };
+                                showDisplayChoice(fallback);
+                            }
                             break;
                         }
                     }
@@ -378,9 +402,11 @@ export class ResolveEntityModal extends Modal {
                     const file = this.selectedFiles[idx];
                     if (!file) return;
 
-                    const [title, ...aliases] = this.getFileDisplayNames(file);
+                    const names = this.getFileDisplayNames(file);
+                    const [title, ...aliases] = names;
                     const choice = this.displayChoices[idx];
-                    const selectedName = choice.kind === "automatic" ? choice.fallback : choice.kind === "name" ? choice.name : undefined;
+                    const selectedName = choice.kind === "automatic" ? choice.fallback ?? correctedName(names) ?? undefined
+                        : choice.kind === "name" ? choice.name : undefined;
                     const menu = new Menu();
                     menu.addItem((item) => item
                         .setTitle("Use transcript text")
@@ -451,11 +477,12 @@ export class ResolveEntityModal extends Modal {
                     newSegment.toggleClass("is-active", newRadio.checked);
                     ignoreSegment.toggleClass("is-active", ignoreRadio.checked);
                     fileArea.style.display = (linkRadio.checked || newRadio.checked) ? "block" : "none";
-                    chooseButton.style.display = linkRadio.checked ? "block" : "none";
+                    linkRow.style.display = linkRadio.checked ? "flex" : "none";
                     newInput.inputEl.style.display = newRadio.checked ? "block" : "none";
                     newAliasRow.style.display = newRadio.checked ? "flex" : "none";
                     updateMisspellingToggle(linkRadio.checked ? this.selectedFiles[idx] : null);
                     updateDisplayName();
+                    updateMatch();
                 };
 
                 linkSegment.onclick = () => { linkRadio.checked = true; this.choices[idx] = "link"; updateVisibility(); };
@@ -498,6 +525,114 @@ export class ResolveEntityModal extends Modal {
         };
     }
 
+    /**
+     * One quiet line saying which name on the suggested note matched the transcript, shown only
+     * when the note still has that name (a reliable trace). A title or alias is shown while the
+     * suggestion is linked and only if it differs from what was transcribed. A saved misspelling is
+     * always shown, with Remove: a pending choice, undone with Keep, applied only with Apply and
+     * kept when the review is paused. Returns an update function for choice changes.
+     */
+    private renderMatch(row: HTMLElement, entitySel: EntityFileSelection, idx: number, linksSuggestion: () => boolean): () => void {
+        const match = entitySel.suggestionMatch;
+        const file = match && this.allFiles.find((f) => f.file.path === match.path)?.file;
+        const note = file ? this.utilsEngine.enrichFile(file) : undefined;
+        const kind = match && note
+            ? matchedNameKind(match.name, { basename: note.file.basename, aliases: note.aliases, misspellings: note.misspellings })
+            : undefined;
+        // A removal restored from a paused review only stands if the misspelling is still there.
+        if (kind !== "misspelling" || this.removals[idx]?.path !== match?.path) this.removals[idx] = undefined;
+
+        const spoken = entitySel.entityWithFileCandidates.entity.occurrences.map((o) => o.displayName.toLowerCase());
+        const update = () => {
+            row.empty();
+            const show = kind === "misspelling" || (kind !== undefined && linksSuggestion() && !spoken.includes(match!.name.toLowerCase()));
+            row.hidden = !show;
+            if (!show || !match || !note) return;
+
+            if (kind !== "misspelling") {
+                row.appendText(`Matched ${kind === "title" ? "title" : "alias"} `);
+                row.createSpan({ text: `“${match.name}”`, cls: "resolve-entity-match-name" });
+                return;
+            }
+
+            const pending = this.removals[idx] !== undefined;
+            row.toggleClass("is-pending-removal", pending);
+            const noteName = note.file.basename;
+            row.appendText(pending ? "Saved misspelling " : "Matched saved misspelling ");
+            row.createSpan({ text: match.name, cls: "resolve-entity-misspelling-chip" });
+            row.appendText(pending ? ` will be removed from ${noteName} when you apply` : ` on ${noteName}`);
+            const action = row.createEl("button", {
+                text: pending ? "Keep" : "Remove",
+                cls: "resolve-entity-match-action",
+                attr: {
+                    type: "button",
+                    "aria-label": pending
+                        ? `Keep saved misspelling “${match.name}” on ${noteName}`
+                        : `Remove saved misspelling “${match.name}” from ${noteName} when you apply`,
+                },
+            });
+            action.onclick = (e) => {
+                e.preventDefault();
+                this.removals[idx] = pending ? undefined : { path: match.path, name: match.name };
+                // Re-render this row only, then return focus to its button for keyboard users.
+                update();
+                row.querySelector<HTMLButtonElement>(".resolve-entity-match-action")?.focus({ preventScroll: true });
+            };
+        };
+        return update;
+    }
+
+    /**
+     * Fills the context panel. Level -1 shows the short excerpts; More context then shows the whole
+     * paragraphs that mention the entity (level 0) and one more paragraph on each side per step,
+     * with repeated mentions merged into one passage. Returns a function that resets to the excerpts.
+     */
+    private renderContext(panel: HTMLElement, entitySel: EntityFileSelection): () => void {
+        const entity = entitySel.entityWithFileCandidates.entity;
+        const fullRadius = this.taggedText ? fullContextRadius(this.taggedText, entity) : -1;
+        const body = panel.createDiv("resolve-entity-context-body");
+        const actions = panel.createDiv("resolve-entity-context-actions");
+        const less = actions.createEl("button", { text: "Less context", cls: "resolve-entity-context-step", attr: { type: "button" } });
+        const more = actions.createEl("button", { text: "More context", cls: "resolve-entity-context-step", attr: { type: "button" } });
+        let level = -1;
+
+        const addSegments = (el: HTMLElement, segments: ContextSegment[]) => {
+            for (const s of segments) {
+                if (s.mention) el.createEl("strong", { text: s.text });
+                else el.appendText(s.text);
+            }
+        };
+        const draw = () => {
+            body.empty();
+            panel.toggleClass("is-expanded", level >= 0);
+            if (level < 0 || !this.taggedText) {
+                for (const occ of entity.occurrences) {
+                    addSegments(body.createDiv("resolve-entity-context-excerpt"), excerptSegments(occ.sentence, occ.displayName));
+                }
+            } else {
+                surroundingContext(this.taggedText, entity, level).forEach((passage, i) => {
+                    if (i > 0) body.createDiv({ cls: "resolve-entity-context-gap", text: "…", attr: { "aria-hidden": "true" } });
+                    for (const paragraph of passage) {
+                        addSegments(body.createDiv(paragraph.heading ? "resolve-entity-context-heading" : "resolve-entity-context-paragraph"), paragraph.segments);
+                    }
+                });
+            }
+            less.hidden = level < 0;
+            more.hidden = fullRadius < 0 || level >= fullRadius;
+            actions.hidden = less.hidden && more.hidden;
+        };
+        // Keep focus on a step button that is still there after redrawing.
+        const step = (delta: number, from: HTMLButtonElement) => {
+            level += delta;
+            draw();
+            (from.hidden ? (from === more ? less : more) : from).focus({ preventScroll: true });
+        };
+        more.onclick = (e) => { e.preventDefault(); step(1, more); };
+        less.onclick = (e) => { e.preventDefault(); step(-1, less); };
+
+        return () => { level = -1; draw(); };
+    }
+
     private addFeedback(
         buttonParent: HTMLElement, label: string,
         value: string, onInput: (value: string) => void,
@@ -535,6 +670,7 @@ export class ResolveEntityModal extends Modal {
             current.wasManuallyResolved = true;
             current.displayChoice = choice === "link" ? this.displayChoices[idx] : undefined;
             current.reviewChoice = choice === "link" || choice === "new" ? choice : "ignore";
+            current.removeMisspelling = this.removals[idx];
 
             if (choice === "new") {
                 const name = this.newFileComponents[idx]?.getValue().trim();
