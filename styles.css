@@ -59,6 +59,12 @@
     margin: 0;
 }
 
+/* Let the recording controls share the row before the button fills its own line. */
+.is-phone .transcription-file-list .setting-item.transcription-recording-row .setting-item-control > button.mod-cta {
+    flex-grow: 1;
+    width: auto;
+}
+
 .transcription-file-list .transcription-recording-row .transcription-speaker-toggle {
     display: inline-flex;
     flex: 0 0 auto;
