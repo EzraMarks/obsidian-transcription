@@ -153,6 +153,7 @@ export function audioNotice(summary: AudioCheckSummary): string | undefined {
 export function applyAudioDecisions(
     text: string, spans: readonly UnclearSpan[], decisions: readonly AudioDecision[], markers: AudioMarkers,
     nonce = newMarkerNonce(),
+    onReplace?: (start: number, end: number, length: number) => void,
 ): string {
     let previousEnd = 0;
     for (const { primary: { start, end }, primaryText } of spans) {
@@ -186,12 +187,14 @@ export function applyAudioDecisions(
             if (!replacement) continue;
             const before = start > 0 && !/\s/.test(text[start - 1]) ? " " : "";
             const after = start < text.length && !/\s/.test(text[start]) ? " " : "";
+            onReplace?.(start, end, before.length + replacement.length + after.length);
             text = text.slice(0, start) + before + replacement + after + text.slice(end);
             continue;
         }
         // Deleting the words outright: also drop one neighbouring space.
         if (!replacement && /\s/.test(text[end] ?? "")) end++;
         else if (!replacement && start > 0 && /\s/.test(text[start - 1])) start--;
+        onReplace?.(start, end, replacement.length);
         text = text.slice(0, start) + replacement + text.slice(end);
     }
     Object.assign(markers, created);

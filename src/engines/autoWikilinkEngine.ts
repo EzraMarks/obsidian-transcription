@@ -209,6 +209,7 @@ export interface SuspendedPipelineState {
     audioMarkers?: Record<string, string>;
     /** Unclear-audio summary lines, shown again when the review is resumed. */
     audioNotes?: string[];
+    speakerTranscript?: import("./speakerAttribution").SpeakerTranscript;
     suspendedAt: number;
 }
 
@@ -217,6 +218,7 @@ export class UserSuspendedError extends Error {
     scopedContext?: Record<string, string>;
     audioMarkers?: Record<string, string>;
     audioNotes?: string[];
+    speakerTranscript?: import("./speakerAttribution").SpeakerTranscript;
     stepName?: string;
     fileTypeTags?: Record<string, string[]>;
 
@@ -334,7 +336,7 @@ export class AutoWikilinkEngine {
     private static readonly SEMANTIC_MAX_BATCHES = 2;
 
     /** Main entry point: applies auto-wikilinks to the given text */
-    async applyAutoWikilink(input: string, entityTypes: EntityTypeConfig[], runLog?: RunLog, loggedStep?: StepLog, signal?: AbortSignal, batchReviewLabel?: BatchReviewLabel, audioNotice?: AudioNotice, options: { taggingModel?: string } = {}): Promise<string> {
+    async applyAutoWikilink(input: string, entityTypes: EntityTypeConfig[], runLog?: RunLog, loggedStep?: StepLog, signal?: AbortSignal, batchReviewLabel?: BatchReviewLabel, audioNotice?: AudioNotice, options: { taggingModel?: string; onReviewReady?: () => Promise<void> } = {}): Promise<string> {
         const record = recorderFor(loggedStep);
 
         // Tag all entity types in one LLM call. The tagger may only add tags: if removing them does not
@@ -456,6 +458,7 @@ export class AutoWikilinkEngine {
             }));
         }
         await runLog?.save();
+        if (selections.length && !signal?.aborted) await options.onReviewReady?.();
         const finalSelections = await this.reviews.run(() => this.logReview(loggedStep, () => this.openResolveModal(
             selections, allEnrichedFiles, fileTypeTags, taggedText, runLog, signal, batchReviewLabel, audioNotice,
         )));

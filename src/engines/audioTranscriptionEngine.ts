@@ -1,6 +1,7 @@
 import { TranscriptionSettings } from "src/settings";
 import { TFile, Vault, App } from "obsidian";
 import { StatusBar } from "../status";
+import type { DiarizedSegment, TimedWord } from "./speakerAttribution";
 import { AutoWikilinkEngine, UserCancelledError } from "./autoWikilinkEngine";
 import { detectUnclearAudio, joinSegmentText, TranscriptSegment, UnclearSpan } from "./unclearAudioDetector";
 
@@ -38,7 +39,10 @@ export interface CheckedTranscription {
         alternateText: string;
     };
     unavailable?: CheckUnavailable;
+    speakerTiming?: { words: TimedWord[]; segments: DiarizedSegment[] };
 }
+
+export const DIARIZATION_MODEL = "gpt-4o-transcribe-diarize";
 
 const TRANSCRIPTIONS_URL = "https://api.openai.com/v1/audio/transcriptions";
 
@@ -77,6 +81,14 @@ export class AudioTranscriptionEngine {
      * timing only skips the check. Cancelling aborts both requests.
      */
     async transcribeWithCheck(file: TFile, signal?: AbortSignal): Promise<CheckedTranscription> {
+        return this.transcribeDetailed(file, true, false, signal);
+    }
+
+    async transcribeWithSpeakers(file: TFile, check: boolean, signal?: AbortSignal): Promise<CheckedTranscription> {
+        return this.transcribeDetailed(file, check, true, signal);
+    }
+
+    private async transcribeDetailed(file: TFile, check: boolean, speakers: boolean, signal?: AbortSignal): Promise<CheckedTranscription> {
         const audio = await this.vault.readBinary(file);
         if (signal?.aborted) throw new UserCancelledError();
         const blob = new Blob([audio]);
@@ -87,7 +99,7 @@ export class AudioTranscriptionEngine {
             // Settles to text or a failure reason. It never rejects, so it cannot become unhandled.
             // Same request shape as the primary (tested on the real API), plus the fixed temperature.
             // Its segment end time is extra coverage evidence; if absent, the check works without it.
-            const secondPass = this.post(blob, file.name, {
+            const secondPass = check ? this.post(blob, file.name, {
                 model: VERIFIER.model, response_format: "verbose_json", "timestamp_granularities[]": "segment",
                 temperature: VERIFIER.temperature,
             }, requests.signal)
@@ -97,13 +109,19 @@ export class AudioTranscriptionEngine {
                             ? { text: json.text, end: lastSegmentEnd(json.segments, json.text), degenerate: degenerateSegments(json.segments) }
                             : { failed: "second_pass_empty" },
                     () => ({ failed: "second_pass_failed" as const }),
-                );
+                ) : undefined;
+            const diarization = speakers ? this.post(blob, file.name, {
+                model: DIARIZATION_MODEL, response_format: "diarized_json", chunking_strategy: "auto",
+            }, requests.signal).then(
+                json => Array.isArray(json?.segments) ? json.segments as DiarizedSegment[] : [],
+                () => [],
+            ) : undefined;
 
             let primary: any;
             try {
                 primary = await this.post(blob, file.name, {
                     model: "whisper-1", response_format: "verbose_json", "timestamp_granularities[]": "segment",
-                }, requests.signal);
+                }, requests.signal, speakers);
             } catch (error) {
                 requests.abort();
                 throw signal?.aborted ? new UserCancelledError() : error;
@@ -114,38 +132,45 @@ export class AudioTranscriptionEngine {
                 requests.abort();
                 return { text };
             }
+            const speakerSegments = await diarization;
+            if (signal?.aborted) throw new UserCancelledError();
+            const speakerTiming = speakerSegments?.length && Array.isArray(primary.words)
+                ? { words: primary.words as TimedWord[], segments: speakerSegments } : undefined;
+            const base = { text, speakerTiming };
+            if (!secondPass) return base;
             const segments = usableSegments(primary.segments, text);
             if (!segments) {
                 requests.abort();
-                return { text, unavailable: "no_timing" };
+                return { ...base, unavailable: "no_timing" };
             }
 
             const alternate = await secondPass;
             if (signal?.aborted) throw new UserCancelledError();
-            if ("failed" in alternate) return { text, unavailable: alternate.failed };
+            if ("failed" in alternate) return { ...base, unavailable: alternate.failed };
             try {
                 const report = detectUnclearAudio(segments, alternate.text);
                 const mapped = mapSpansOnto(report.primaryText, text, report.spans);
-                if (!mapped) return { text, unavailable: "check_failed" };
+                if (!mapped) return { ...base, unavailable: "check_failed" };
                 const duration = segments[segments.length - 1].end;
                 const { spans: covered, incompleteFrom } = splitIncompleteTail(mapped, duration, alternate.end);
                 const overlaps = (s: UnclearSpan) => alternate.degenerate.some((d) => s.startTime < d.end && s.endTime > d.start);
                 const spans = covered.filter((s) => !overlaps(s));
                 const unchecked = covered.filter(overlaps);
-                return { text, check: { spans, unchecked, agreement: report.agreement, duration, incompleteFrom, alternateText: alternate.text } };
+                return { ...base, check: { spans, unchecked, agreement: report.agreement, duration, incompleteFrom, alternateText: alternate.text } };
             } catch (error) {
                 console.error("Unclear-audio check failed:", error);
-                return { text, unavailable: "check_failed" };
+                return { ...base, unavailable: "check_failed" };
             }
         } finally {
             signal?.removeEventListener("abort", abort);
         }
     }
 
-    private async post(file: Blob, name: string, fields: Record<string, string>, signal: AbortSignal): Promise<any> {
+    private async post(file: Blob, name: string, fields: Record<string, string>, signal: AbortSignal, wordTimings = false): Promise<any> {
         const formData = new FormData();
         formData.append("file", file, name);
         for (const [key, value] of Object.entries(fields)) formData.append(key, value);
+        if (wordTimings) formData.append("timestamp_granularities[]", "word");
         const response = await fetch(TRANSCRIPTIONS_URL, {
             method: "POST",
             headers: { Authorization: `Bearer ${this.settings.openaiKey}` },

@@ -33,6 +33,7 @@ interface TranscriptionSettings {
     openaiKey: string;
     pipelineDefinitionsFolder: string;
     runLogFolder: string;
+    speakerNotesFolder: string;
     lastModifiedFrontmatterField: string;
     dateCreatedFrontmatterField: string;
     /** When true, starts a local HTTP test server on plugin load. Set in data.json — not exposed in the UI. */
@@ -45,6 +46,7 @@ const DEFAULT_SETTINGS: TranscriptionSettings = {
     openaiKey: "",
     pipelineDefinitionsFolder: "",
     runLogFolder: "",
+    speakerNotesFolder: "",
     lastModifiedFrontmatterField: "",
     dateCreatedFrontmatterField: "",
     testMode: false,
@@ -94,6 +96,19 @@ class TranscriptionSettingTab extends PluginSettingTab {
                 text.setPlaceholder("Logs/Journal Transcription").setValue(this.plugin.settings.runLogFolder);
                 const saveFolder = async (value: string) => {
                     this.plugin.settings.runLogFolder = value.trim();
+                    await this.plugin.saveSettings();
+                };
+                new FolderSuggest(this.app, text.inputEl, saveFolder);
+                text.onChange(saveFolder);
+            });
+
+        new Setting(containerEl)
+            .setName("Speaker notes folder")
+            .setDesc("Only show notes in this folder and its subfolders when assigning speakers. Leave blank to search all notes.")
+            .addText(text => {
+                text.setValue(this.plugin.settings.speakerNotesFolder);
+                const saveFolder = async (value: string) => {
+                    this.plugin.settings.speakerNotesFolder = value.trim();
                     await this.plugin.saveSettings();
                 };
                 new FolderSuggest(this.app, text.inputEl, saveFolder);

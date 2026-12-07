@@ -12,7 +12,8 @@ import {
 } from "obsidian";
 import { StatusBar } from "./status";
 import { TranscriptionSettings, DEFAULT_SETTINGS, TranscriptionSettingTab } from "./settings";
-import { PipelineEngine } from "./pipelineEngine";
+import { PipelineEngine, type AssignSpeakers } from "./pipelineEngine";
+import { SpeakerAssignmentModal } from "./speakerAssignmentModal";
 import { UserCancelledError, UserSuspendedError, SuspendedPipelineState, type BatchReviewLabel } from "./engines/autoWikilinkEngine";
 import { TranscriptionModal } from "./transcriptionModal";
 // Type-only: the runtime module needs Node's `http`, which does not exist on mobile.
@@ -33,8 +34,12 @@ export default class Transcription extends Plugin {
     private ongoingTranscriptionTasks: Array<{
         task: Promise<void>;
         abortController: AbortController;
+        preparationProgress?: number;
+        preparationReady?: boolean;
     }> = [];
     private readonly journalWrites = new SerialQueue();
+    private transcriptionActivityTotal = 0;
+    private transcriptionActivityFailures = 0;
     private transcriptionActivityEl?: HTMLElement;
     private transcriptionActivityNotice?: Notice;
     private suspendedPipelines: SuspendedPipelineState[] = [];
@@ -99,7 +104,7 @@ export default class Transcription extends Plugin {
     private openTranscriptionModal(
         parentFile: TFile,
         files: TFile[],
-        onConfirm: (files: TFile[], pipeline: TFile) => void,
+        onConfirm: (files: TFile[], pipeline: TFile, speakerFiles: ReadonlySet<string>) => void,
     ): void {
         const pipelineFiles = this.pipelineEngine.getPipelineFiles();
         if (pipelineFiles.length === 0) {
@@ -109,20 +114,35 @@ export default class Transcription extends Plugin {
         new TranscriptionModal(this.app, parentFile, files, pipelineFiles, onConfirm).open();
     }
 
-    private startTranscription(run: (abortController: AbortController) => Promise<void>): void {
+    private startTranscription(run: (abortController: AbortController) => Promise<void>, needsPreparation = true): void {
         const abortController = new AbortController();
-        const task = run(abortController)
+        const task = Promise.resolve()
+            .then(() => run(abortController))
             .catch((error) => {
+                this.endTranscriptionActivity(abortController, true);
                 if (this.settings.debug) console.log(error);
                 new Notice(`Transcription failed: ${error}`, 10 * 1000);
             })
-            .finally(() => {
-                this.ongoingTranscriptionTasks = this.ongoingTranscriptionTasks.filter(
-                    (entry) => entry.abortController !== abortController,
-                );
-                this.updateTranscriptionActivity();
-            });
-        this.ongoingTranscriptionTasks.push({ task, abortController });
+            .finally(() => this.endTranscriptionActivity(abortController));
+        this.ongoingTranscriptionTasks.push({ task, abortController, preparationReady: !needsPreparation });
+        this.transcriptionActivityTotal++;
+        this.updateTranscriptionActivity();
+    }
+
+    private endTranscriptionActivity(abortController: AbortController | null, failed = false): void {
+        const index = this.ongoingTranscriptionTasks.findIndex((entry) => entry.abortController === abortController);
+        if (index === -1) return;
+        this.ongoingTranscriptionTasks.splice(index, 1);
+        if (failed && !abortController?.signal.aborted) this.transcriptionActivityFailures++;
+        this.updateTranscriptionActivity();
+    }
+
+    private updatePreparationProgress(abortController: AbortController, progress: number, ready = false): void {
+        const task = this.ongoingTranscriptionTasks.find((entry) => entry.abortController === abortController);
+        if (!task || task.abortController.signal.aborted || task.preparationReady) return;
+        if (!ready && (task.preparationProgress ?? -1) >= progress) return;
+        task.preparationProgress = progress;
+        task.preparationReady = ready;
         this.updateTranscriptionActivity();
     }
 
@@ -137,25 +157,58 @@ export default class Transcription extends Plugin {
     }
 
     private updateTranscriptionActivity(): void {
-        const count = this.ongoingTranscriptionTasks.filter(({ abortController }) => !abortController.signal.aborted).length;
-        const message = count > 1 ? `Transcribing · ${count}` : "Transcribing";
+        const active = this.ongoingTranscriptionTasks.filter(({ abortController }) => !abortController.signal.aborted);
+        if (active.length === 0) {
+            this.transcriptionActivityTotal = 0;
+            this.transcriptionActivityFailures = 0;
+        }
+        const preparing = active.filter(({ preparationReady }) => !preparationReady);
+        if (preparing.length === 0) {
+            this.transcriptionActivityNotice?.hide();
+            this.transcriptionActivityNotice = undefined;
+            if (this.transcriptionActivityEl) {
+                this.transcriptionActivityEl.replaceChildren();
+                this.transcriptionActivityEl.hidden = true;
+            }
+            return;
+        }
 
+        const activity = this.renderTranscriptionActivity(preparing.map(({ preparationProgress }) => preparationProgress));
         if (Platform.isMobileApp) {
-            if (count === 0) {
-                this.transcriptionActivityNotice?.hide();
-                this.transcriptionActivityNotice = undefined;
-            } else if (this.transcriptionActivityNotice) {
-                this.transcriptionActivityNotice.setMessage(message);
+            if (this.transcriptionActivityNotice) {
+                this.transcriptionActivityNotice.setMessage(activity);
             } else {
-                this.transcriptionActivityNotice = new Notice(message, 0);
+                this.transcriptionActivityNotice = new Notice(activity, 0);
             }
         } else if (this.transcriptionActivityEl) {
-            this.transcriptionActivityEl.textContent = count > 0 ? message : "";
-            this.transcriptionActivityEl.hidden = count === 0;
+            this.transcriptionActivityEl.replaceChildren(activity);
+            this.transcriptionActivityEl.hidden = false;
         }
     }
 
-    private startRecordings(parentFile: TFile, files: TFile[], pipelineFile: TFile): void {
+    private renderTranscriptionActivity(preparing: (number | undefined)[]): DocumentFragment {
+        const total = this.transcriptionActivityTotal;
+        const failures = this.transcriptionActivityFailures;
+        const ready = preparing.includes(1);
+        let message = ready ? "Ready for review" : "Transcribing";
+        if (!ready && total > 1) message += ` · ${preparing.length} of ${total} remaining`;
+        if (failures > 0) message += ` · ${failures} failed`;
+
+        const label = document.createElement("span");
+        label.textContent = message;
+        const progress = document.createElement("progress");
+        progress.className = "transcription-activity-progress";
+        progress.setAttribute("aria-label", "Transcription preparation progress");
+        if (total > 1 || preparing[0] !== undefined) {
+            progress.max = total;
+            progress.value = ready ? total : total - preparing.length + preparing.reduce<number>((sum, value) => sum + (value ?? 0), 0);
+        }
+        const activity = document.createDocumentFragment();
+        activity.append(label, progress);
+        return activity;
+    }
+
+    private startRecordings(parentFile: TFile, files: TFile[], pipelineFile: TFile, speakerFiles?: ReadonlySet<string>): void {
         const total = files.length;
         let reviewsOpened = 0;
         for (const file of files) {
@@ -165,14 +218,14 @@ export default class Transcription extends Plugin {
                 return `${position} of ${total}`;
             } : undefined;
             this.startTranscription((controller) =>
-                this.transcribeAndWrite(parentFile, file, pipelineFile, controller, batchReviewLabel),
+                this.transcribeAndWrite(parentFile, file, pipelineFile, controller, batchReviewLabel, speakerFiles?.has(file.path)),
             );
         }
     }
 
     public async transcribeAndWrite(
         parent_file: TFile, file: TFile, pipelineFile: TFile,
-        abortController: AbortController | null, batchReviewLabel?: BatchReviewLabel,
+        abortController: AbortController | null, batchReviewLabel?: BatchReviewLabel, speakerMode = false,
     ) {
         const folder = this.settings.runLogFolder;
         const runLog = folder ? new RunLog(this.app.vault, folder, {
@@ -184,6 +237,8 @@ export default class Transcription extends Plugin {
 
             const transcription = await this.pipelineEngine.runPipeline(
                 parent_file, file, pipelineFile, runLog, abortController?.signal, batchReviewLabel,
+                abortController ? (progress, ready) => this.updatePreparationProgress(abortController, progress, ready) : undefined,
+                speakerMode ? this.assignSpeakers(parent_file) : undefined,
             );
 
             if (abortController?.signal?.aborted) {
@@ -194,12 +249,15 @@ export default class Transcription extends Plugin {
 
             await this.finishTranscription(parent_file, file, transcription, runLog, abortController?.signal);
         } catch (error) {
-            if (abortController?.signal.aborted || error instanceof UserCancelledError) {
+            const cancelled = abortController?.signal.aborted || error instanceof UserCancelledError;
+            const paused = error instanceof UserSuspendedError;
+            this.endTranscriptionActivity(abortController, !cancelled && !paused);
+            if (cancelled) {
                 await runLog?.setStatus("cancelled");
                 new Notice("Transcription cancelled.");
                 return;
             }
-            if (error instanceof UserSuspendedError) {
+            if (paused) {
                 await runLog?.setStatus("paused");
                 this.suspendedPipelines.push({
                     parentFilePath: parent_file.path,
@@ -213,6 +271,7 @@ export default class Transcription extends Plugin {
                     scopedContext: error.scopedContext ?? {},
                     audioMarkers: error.audioMarkers,
                     audioNotes: error.audioNotes,
+                    speakerTranscript: error.speakerTranscript,
                     suspendedAt: Date.now(),
                     runLog,
                 });
@@ -240,8 +299,8 @@ export default class Transcription extends Plugin {
                     item.setTitle("Transcribe")
                         .setIcon("headphones")
                         .onClick(async () => {
-                            this.openTranscriptionModal(parentFile, [file], (selectedFiles, pipelineFile) => {
-                                this.startRecordings(parentFile, selectedFiles, pipelineFile);
+                            this.openTranscriptionModal(parentFile, [file], (selectedFiles, pipelineFile, speakerFiles) => {
+                                this.startRecordings(parentFile, selectedFiles, pipelineFile, speakerFiles);
                             });
                         });
                 });
@@ -279,7 +338,7 @@ export default class Transcription extends Plugin {
                     new SuspendResumeModal(
                         this.app,
                         this.suspendedPipelines,
-                        (state) => this.startTranscription((controller) => this.resumeTranscription(state, controller)),
+                        (state) => this.startTranscription((controller) => this.resumeTranscription(state, controller), false),
                         (state) => {
                             this.suspendedPipelines = this.suspendedPipelines.filter((s) => s !== state);
                             void state.runLog?.setStatus("discarded");
@@ -294,8 +353,8 @@ export default class Transcription extends Plugin {
                     new Notice("No transcribable files found in view.");
                     return;
                 }
-                this.openTranscriptionModal(parentFile, files, (selectedFiles, pipelineFile) => {
-                    this.startRecordings(parentFile, selectedFiles, pipelineFile);
+                this.openTranscriptionModal(parentFile, files, (selectedFiles, pipelineFile, speakerFiles) => {
+                    this.startRecordings(parentFile, selectedFiles, pipelineFile, speakerFiles);
                 });
             },
         });
@@ -392,6 +451,23 @@ export default class Transcription extends Plugin {
         }
     }
 
+    private assignSpeakers(target: TFile): AssignSpeakers {
+        return (speakers, recording, signal) => new Promise((resolve, reject) => {
+            if (signal?.aborted) {
+                reject(new UserCancelledError());
+                return;
+            }
+            const close = () => modal.close();
+            const modal = new SpeakerAssignmentModal(this.app, recording, target, speakers, this.settings.speakerNotesFolder, assignments => {
+                signal?.removeEventListener("abort", close);
+                if (signal?.aborted) reject(new UserCancelledError());
+                else resolve(assignments);
+            });
+            signal?.addEventListener("abort", close, { once: true });
+            modal.open();
+        });
+    }
+
     private async resumeTranscription(state: SuspendedPipelineState, abortController: AbortController): Promise<void> {
         if (!this.suspendedPipelines.includes(state)) return;
         const parentFile = this.app.vault.getFileByPath(state.parentFilePath);
@@ -405,7 +481,7 @@ export default class Transcription extends Plugin {
         const runLog = state.runLog;
         try {
             await runLog?.setStatus("running");
-            const transcription = await this.pipelineEngine.resumeFromSuspended(state, abortController.signal);
+            const transcription = await this.pipelineEngine.resumeFromSuspended(state, abortController.signal, this.assignSpeakers(parentFile));
 
             if (abortController.signal.aborted) {
                 await runLog?.setStatus("cancelled");
@@ -417,12 +493,15 @@ export default class Transcription extends Plugin {
             const audioFile = audioPath ? this.app.vault.getFileByPath(audioPath) : null;
             await this.finishTranscription(parentFile, audioFile, transcription, runLog, abortController.signal);
         } catch (error) {
-            if (abortController.signal.aborted || error instanceof UserCancelledError) {
+            const cancelled = abortController.signal.aborted || error instanceof UserCancelledError;
+            const paused = error instanceof UserSuspendedError;
+            this.endTranscriptionActivity(abortController, !cancelled && !paused);
+            if (cancelled) {
                 await runLog?.setStatus("cancelled");
                 new Notice("Transcription cancelled.");
                 return;
             }
-            if (error instanceof UserSuspendedError) {
+            if (paused) {
                 await runLog?.setStatus("paused");
                 this.suspendedPipelines.push({
                     ...state,
@@ -432,6 +511,7 @@ export default class Transcription extends Plugin {
                     scopedContext: error.scopedContext ?? state.scopedContext,
                     audioMarkers: error.audioMarkers ?? state.audioMarkers,
                     audioNotes: error.audioNotes ?? state.audioNotes,
+                    speakerTranscript: error.speakerTranscript ?? state.speakerTranscript,
                     autoWikilinkStepName: error.stepName ?? state.autoWikilinkStepName,
                     suspendedAt: Date.now(),
                 });

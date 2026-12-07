@@ -1,10 +1,11 @@
-import { App, Modal, Setting, TFile, type HeadingCache } from "obsidian";
+import { App, Modal, Setting, TFile, ToggleComponent, type HeadingCache } from "obsidian";
 import { compareNotePositions, resolvedNoteReferences } from "./noteReferences";
 
 type RecordingGroup = { heading?: string; files: TFile[] };
 
 export class TranscriptionModal extends Modal {
     private selectedFiles: Set<TFile> = new Set();
+    private readonly speakerFiles = new Set<string>();
     private selectedPipeline: TFile;
     private multiSelectMode = false;
     private recordingGroups: RecordingGroup[] = [];
@@ -14,7 +15,7 @@ export class TranscriptionModal extends Modal {
         private readonly parentFile: TFile,
         private readonly files: TFile[],
         private readonly pipelineFiles: TFile[],
-        private readonly onConfirm: (files: TFile[], pipeline: TFile) => void,
+        private readonly onConfirm: (files: TFile[], pipeline: TFile, speakerFiles: ReadonlySet<string>) => void,
     ) {
         super(app);
         this.selectedPipeline = pipelineFiles[0];
@@ -100,6 +101,21 @@ export class TranscriptionModal extends Modal {
 
             for (const file of group.files) {
                 const setting = new Setting(containerEl).setName(file.name);
+                setting.settingEl.addClass("transcription-recording-row");
+                const speakerOption = setting.controlEl.createDiv({ cls: "transcription-speaker-toggle" });
+                const label = speakerOption.createSpan({ text: "Speaker labels" });
+                const toggle = new ToggleComponent(speakerOption).setValue(this.speakerFiles.has(file.path));
+                toggle.toggleEl.setAttribute("aria-label", "Speaker labels for " + file.name);
+                const setSpeakerLabels = (enabled: boolean) => {
+                    if (enabled) this.speakerFiles.add(file.path);
+                    else this.speakerFiles.delete(file.path);
+                };
+                toggle.onChange(setSpeakerLabels);
+                label.onclick = () => {
+                    const enabled = !this.speakerFiles.has(file.path);
+                    toggle.setValue(enabled);
+                    setSpeakerLabels(enabled);
+                };
                 if (this.multiSelectMode) {
                     setting.addToggle(toggle => toggle
                         .setValue(false)
@@ -113,7 +129,7 @@ export class TranscriptionModal extends Modal {
                         .setCta()
                         .onClick(() => {
                             this.close();
-                            this.onConfirm([file], this.selectedPipeline);
+                            this.onConfirm([file], this.selectedPipeline, new Set(this.speakerFiles));
                         }),
                     );
                 }
@@ -126,7 +142,7 @@ export class TranscriptionModal extends Modal {
             transcribeBtn.addEventListener("click", () => {
                 if (this.selectedFiles.size === 0) return;
                 this.close();
-                this.onConfirm([...this.selectedFiles], this.selectedPipeline);
+                this.onConfirm([...this.selectedFiles], this.selectedPipeline, new Set(this.speakerFiles));
             });
         }
     }

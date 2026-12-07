@@ -100,7 +100,17 @@ function makeStub(label: string) {
 export const App = makeStub("App");
 export const Vault = makeStub("Vault");
 export const Modal = makeStub("Modal");
-export const Notice = makeStub("Notice");
+export class Notice {
+    hidden = false;
+    constructor(public message: string | DocumentFragment, public duration?: number) {}
+    setMessage(message: string | DocumentFragment) {
+        this.message = message;
+        return this;
+    }
+    hide() {
+        this.hidden = true;
+    }
+}
 export const Plugin = makeStub("Plugin");
 export const ItemView = makeStub("ItemView");
 export const MarkdownView = makeStub("MarkdownView");
@@ -109,7 +119,7 @@ export const Menu = makeStub("Menu");
 export const FuzzySuggestModal = makeStub("FuzzySuggestModal");
 export const TextComponent = makeStub("TextComponent");
 
-export const Platform = { isMobile: false, isDesktop: true };
+export const Platform = { isMobile: false, isDesktop: true, isMobileApp: false };
 
 export class PluginSettingTab {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any

@@ -11,7 +11,7 @@
  * rather than exercised directly, because main.ts needs a real Obsidian Plugin.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { TFile, TFolder } from "obsidian";
+import { Platform, TFile, TFolder } from "obsidian";
 import { memoryAdapter } from "./helpers/memoryVault";
 
 const { modalScript } = vi.hoisted(() => ({ modalScript: [] as Array<(args: any[]) => void> }));
@@ -31,6 +31,7 @@ vi.mock("src/resolveEntityModal", () => ({
 import Transcription from "src/main";
 import { TranscriptionModal } from "src/transcriptionModal";
 import { PipelineEngine } from "src/pipelineEngine";
+import { attributeSpeakers } from "src/engines/speakerAttribution";
 import { RunLog } from "src/runLog";
 import { DEFAULT_SETTINGS } from "src/settings";
 import { AutoWikilinkEngine, SuspendedPipelineState, UserCancelledError, UserSuspendedError, type LinkDisplayChoice } from "src/engines/autoWikilinkEngine";
@@ -231,11 +232,21 @@ describe("journal writes", () => {
 });
 
 describe("batch transcription", () => {
+    beforeEach(() => {
+        vi.stubGlobal("document", {
+            createElement: (tag: string) => ({ tag, setAttribute: vi.fn() }),
+            createDocumentFragment: () => ({
+                children: [] as HTMLElement[],
+                append(...children: HTMLElement[]) { this.children.push(...children); },
+            }),
+        });
+    });
+
     it("starts every recording in parallel and updates the activity count as each finishes", async () => {
         const plugin = new Transcription({} as any, {} as any);
         plugin.settings = { ...DEFAULT_SETTINGS };
-        const activity = { textContent: "", hidden: true } as HTMLElement;
-        plugin["transcriptionActivityEl"] = activity;
+        const activity = { replaceChildren: vi.fn(), hidden: true };
+        plugin["transcriptionActivityEl"] = activity as unknown as HTMLElement;
         const journal = file("Journal/2026-W48.md");
         const pipeline = file("Pipelines/Journal.md");
         const first = file("Audio/first.m4a");
@@ -248,9 +259,17 @@ describe("batch transcription", () => {
 
         plugin["startRecordings"](journal, [first, second], pipeline);
         const [firstTask, secondTask] = plugin["ongoingTranscriptionTasks"].map(({ task }) => task);
-        expect(activity).toMatchObject({ hidden: false, textContent: "Transcribing · 2" });
+        expect(activity.hidden).toBe(false);
+        expect(activity.replaceChildren.mock.lastCall?.[0]).toMatchObject({ children: [
+            { textContent: "Transcribing · 2 of 2 remaining" },
+            { tag: "progress", max: 2, value: 0 },
+        ] });
         await secondTask;
-        expect(activity).toMatchObject({ hidden: false, textContent: "Transcribing" });
+        expect(activity.hidden).toBe(false);
+        expect(activity.replaceChildren.mock.lastCall?.[0]).toMatchObject({ children: [
+            { textContent: "Transcribing · 1 of 2 remaining" },
+            { tag: "progress", max: 2, value: 1 },
+        ] });
 
         expect(transcribe.mock.calls.map(([, recording]) => recording)).toEqual([first, second]);
         const [firstLabel, secondLabel] = transcribe.mock.calls.map((call) => call[4]);
@@ -260,15 +279,96 @@ describe("batch transcription", () => {
 
         finishFirst();
         await firstTask;
-        expect(activity).toMatchObject({ hidden: true, textContent: "" });
+        expect(activity.hidden).toBe(true);
+        expect(activity.replaceChildren).toHaveBeenLastCalledWith();
 
         expect(transcribe.mock.calls.map(([, recording]) => recording)).toEqual([first, second]);
         expect(plugin["ongoingTranscriptionTasks"]).toHaveLength(0);
     });
 
-    it("prepares both recordings while presenting one review at a time", async () => {
+    it("updates the mobile notice when recordings fail even while their final logs are saving", async () => {
+        const { app, journal, pipelineFile, audio } = buildEnv();
+        Platform.isMobileApp = true;
+        const plugin = Object.assign(new Transcription({} as any, {} as any), {
+            app, manifest: { version: "test" },
+        });
+        plugin.settings = { ...DEFAULT_SETTINGS, runLogFolder: "Logs" };
+        let failFirst!: (error: Error) => void;
+        let failSecond!: (error: Error) => void;
+        const firstRun = new Promise<string>((_, reject) => { failFirst = reject; });
+        const secondRun = new Promise<string>((_, reject) => { failSecond = reject; });
+        const runPipeline = vi.fn()
+            .mockReturnValueOnce(firstRun)
+            .mockReturnValueOnce(secondRun);
+        plugin.pipelineEngine = new PipelineEngine(plugin.settings, app.vault as any, null, app as any);
+        vi.spyOn(plugin.pipelineEngine, "runPipeline").mockImplementation(runPipeline);
+        let finishSaving!: () => void;
+        const logSave = new Promise<void>((resolve) => { finishSaving = resolve; });
+        const setStatus = vi.spyOn(RunLog.prototype, "setStatus").mockReturnValue(logSave);
+
+        plugin["startRecordings"](journal, [audio, file("Audio/second.m4a")], pipelineFile);
+        const tasks = plugin["ongoingTranscriptionTasks"].map(({ task }) => task);
+        try {
+            const notice = plugin["transcriptionActivityNotice"];
+            expect(notice).toMatchObject({
+                duration: 0, hidden: false, message: { children: [
+                    { textContent: "Transcribing · 2 of 2 remaining" },
+                    { tag: "progress", max: 2, value: 0 },
+                ] },
+            });
+            await vi.waitFor(() => expect(runPipeline).toHaveBeenCalledTimes(2));
+
+            failFirst(new Error("First recording failed"));
+            await vi.waitFor(() => expect(setStatus).toHaveBeenCalledTimes(1));
+            expect(notice).toMatchObject({
+                hidden: false, message: { children: [
+                    { textContent: "Transcribing · 1 of 2 remaining · 1 failed" },
+                    { tag: "progress", max: 2, value: 1 },
+                ] },
+            });
+
+            failSecond(new Error("Second recording failed"));
+            await vi.waitFor(() => expect(setStatus).toHaveBeenCalledTimes(2));
+            expect(notice).toMatchObject({ hidden: true });
+            expect(plugin["transcriptionActivityNotice"]).toBeUndefined();
+
+            plugin["startTranscription"](async () => {});
+            const [{ task }] = plugin["ongoingTranscriptionTasks"];
+            const nextNotice = plugin["transcriptionActivityNotice"];
+            expect(nextNotice).toMatchObject({ hidden: false, message: { children: [
+                { textContent: "Transcribing" }, { tag: "progress" },
+            ] } });
+            const progress = (nextNotice as unknown as { message: { children: HTMLElement[] } }).message.children[1];
+            expect(progress).not.toHaveProperty("value");
+            await task;
+        } finally {
+            failFirst(new Error("Test cleanup"));
+            failSecond(new Error("Test cleanup"));
+            finishSaving();
+            await Promise.all(tasks);
+            setStatus.mockRestore();
+            Platform.isMobileApp = false;
+        }
+    });
+
+    it("tracks preparation through the link step and hides progress while reviews wait for input", async () => {
         const env = buildEnv();
-        const engine = new PipelineEngine({ ...DEFAULT_SETTINGS }, env.vault as any, null, env.app as any);
+        const plugin = Object.assign(new Transcription({} as any, {} as any), { app: env.app });
+        plugin.settings = { ...DEFAULT_SETTINGS, runLogFolder: "" };
+        plugin.pipelineEngine = new PipelineEngine(plugin.settings, env.vault as any, null, env.app as any);
+        plugin["finishTranscription"] = vi.fn(async () => {});
+        const activity = { replaceChildren: vi.fn(), hidden: true };
+        plugin["transcriptionActivityEl"] = activity as unknown as HTMLElement;
+        let releaseFirst!: () => void;
+        let releaseSecond!: () => void;
+        const firstTagging = new Promise<void>((resolve) => { releaseFirst = resolve; });
+        const secondTagging = new Promise<void>((resolve) => { releaseSecond = resolve; });
+        const fetchFixture = globalThis.fetch;
+        vi.stubGlobal("fetch", async (url: string) => {
+            const response = fetchFixture(url);
+            await (fetchCalls.length === 1 ? firstTagging : secondTagging);
+            return response;
+        });
         let applyFirst: (() => void) | undefined;
         let firstClosed = false;
         modalScript.push(([, selections, , , , onComplete, , , label]) => {
@@ -284,23 +384,173 @@ describe("batch transcription", () => {
             onComplete(selections);
         });
 
-        let reviewsOpened = 0;
-        const batchReviewLabel = () => `${++reviewsOpened} of 2`;
-        const first = engine.runPipeline(env.journal, env.audio, env.pipelineFile, undefined, undefined, batchReviewLabel);
-        const second = engine.runPipeline(env.journal, file("Audio/another.m4a"), env.pipelineFile, undefined, undefined, batchReviewLabel);
+        plugin["startRecordings"](env.journal, [env.audio, file("Audio/another.m4a")], env.pipelineFile);
+        const tasks = plugin["ongoingTranscriptionTasks"].map(({ task }) => task);
+        await vi.waitFor(() => expect(fetchCalls).toHaveLength(2));
+        expect(applyFirst).toBeUndefined();
+        expect(activity.replaceChildren.mock.lastCall?.[0]).toMatchObject({ children: [
+            { textContent: "Transcribing · 2 of 2 remaining" },
+            { max: 2 },
+        ] });
+        const initial = activity.replaceChildren.mock.lastCall?.[0].children[1].value;
+        await vi.waitFor(() => expect(activity.replaceChildren.mock.lastCall?.[0].children[1].value).toBeGreaterThan(initial), { timeout: 1500 });
+        expect(activity.replaceChildren.mock.lastCall?.[0].children[1].value).toBeLessThan(2);
 
-        await vi.waitFor(() => {
-            expect(fetchCalls).toHaveLength(2);
-            expect(applyFirst).toBeDefined();
-        });
+        releaseFirst();
+        await vi.waitFor(() => expect(applyFirst).toBeDefined());
+        expect(activity.replaceChildren.mock.lastCall?.[0]).toMatchObject({ children: [
+            { textContent: "Transcribing · 1 of 2 remaining" },
+            { max: 2 },
+        ] });
+        expect(activity.replaceChildren.mock.calls.some(([fragment]) =>
+            fragment?.children[0].textContent === "Ready for review" && fragment.children[1].value === 2,
+        )).toBe(true);
+
+        releaseSecond();
+        await vi.waitFor(() => expect(activity.hidden).toBe(true));
         expect(modalScript).toHaveLength(1);
         applyFirst!();
-        await Promise.all([first, second]);
+        await Promise.all(tasks);
         expect(modalScript).toHaveLength(0);
+        expect(plugin["finishTranscription"]).toHaveBeenCalledTimes(2);
     });
 });
 
 describe("run log lifecycle through pause and resume", () => {
+    const auditResponse = (edits: unknown[]) => Response.json({ status: "completed", output: [{
+        type: "message", content: [{ type: "output_text", text: JSON.stringify({ edits }) }],
+    }] });
+
+    it("splits an interrupted span into three turns and keeps the original text", async () => {
+        const text = "I was thinking we could take the train and be there. I agree.";
+        const words = text.split(" ").map((word, i) => ({ word, start: i / 4, end: (i + 1) / 4 }));
+        const fetch = vi.fn(async (_url: string, options: RequestInit) => {
+            expect(JSON.parse(JSON.parse(String(options.body)).input)).toEqual([
+                [1, "A", "I was thinking we could take the train and be there."], [2, "B", "I agree."],
+            ]);
+            return auditResponse([{ span: 1, parts: [
+                { speaker: "A", start: "I was", end: "we could" },
+                { speaker: "B", text: "take the train" },
+                { speaker: "A", text: "and be there." },
+            ] }]);
+        });
+        vi.stubGlobal("fetch", fetch);
+        const turns = await attributeSpeakers(text, words, [
+            { speaker: "first", start: 0, end: 2.75 }, { speaker: "second", start: 2.75, end: 3.25 },
+        ], "offline-key");
+        const parts = turns.map((turn, i) => text.slice(turn.offset, turns[i + 1]?.offset));
+        expect(fetch).toHaveBeenCalledOnce();
+        expect(turns.map(turn => [turn.speaker, turn.start])).toEqual([
+            ["Speaker A", 0], ["Speaker B", 1.25], ["Speaker A", 2], ["Speaker B", 2.75],
+        ]);
+        expect(parts.map(part => part.trim())).toEqual(["I was thinking we could", "take the train", "and be there.", "I agree."]);
+        expect(parts.join("")).toBe(text);
+    });
+
+    it("ignores duplicate, ambiguous, incomplete and mid-word edits while applying valid edits", async () => {
+        const text = "We stop here now then stop here now. No changes here. Another speaker. Keep this whole. Don't split words. Same at the end.";
+        const words = text.split(" ").map((word, i) => ({ word, start: i / 4, end: (i + 1) / 4 }));
+        vi.stubGlobal("fetch", vi.fn(async () => auditResponse([
+            { span: 1, parts: [{ speaker: "B", start: "We", end: "stop" }, { speaker: "A", start: "here", end: "now." }] },
+            { span: 2, speaker: "B" }, { span: 2, speaker: "?" },
+            { span: 3, speaker: "?" },
+            { span: 4, parts: [{ speaker: "B", text: "Keep" }, { speaker: "A", text: "whole." }] },
+            { span: 5, parts: [{ speaker: "B", text: "Don" }, { speaker: "A", text: "'t split words." }] },
+            { span: 6, speaker: "invented" },
+        ])));
+        const turns = await attributeSpeakers(text, words, [
+            { speaker: "first", start: 0, end: 2.75 }, { speaker: "second", start: 2.75, end: 3.25 },
+            { speaker: "first", start: 3.25, end: 6 },
+        ], "offline-key");
+        expect(turns.map((turn, i) => [turn.speaker, text.slice(turn.offset, turns[i + 1]?.offset).trim()])).toEqual([
+            ["Speaker A", "We stop here now then stop here now. No changes here."],
+            [undefined, "Another speaker."],
+            ["Speaker A", "Keep this whole. Don't split words. Same at the end."],
+        ]);
+    });
+
+    it("audits a 17-minute transcript in one call and can correct its final span", async () => {
+        const phrases = Array.from({ length: 340 }, (_, index) => `This is line number ${index} and I can hear you clearly.`);
+        const text = phrases.join(" ");
+        const words = phrases.flatMap((phrase, i) => phrase.split(" ").map((word, j) => ({
+            word, start: i * 3 + j * .25, end: i * 3 + (j + 1) * .25,
+        })));
+        const segments = phrases.map((_, i) => ({ start: i * 3, end: i * 3 + 2.75, speaker: i % 2 ? "second" : "first" }));
+        const fetch = vi.fn(async (_url: string, options: RequestInit) => {
+            expect(JSON.parse(JSON.parse(String(options.body)).input).map((row: unknown[]) => row[2])).toEqual(phrases);
+            return auditResponse([{ span: phrases.length, speaker: "A" }]);
+        });
+        vi.stubGlobal("fetch", fetch);
+        const turns = await attributeSpeakers(text, words, segments, "offline-key");
+        expect(fetch).toHaveBeenCalledOnce();
+        expect(turns).toHaveLength(339);
+        expect(turns.at(-1)?.speaker).toBe("Speaker A");
+        expect(text.slice(turns.at(-1)?.offset)).toBe(phrases.slice(-2).join(" "));
+    });
+
+    it.each([false, true])("preserves timing labels and a brief third speaker when there are no edits (request fails: %s)", async (fails) => {
+        const text = "First speaker talks. Another speaker replies. Hello.";
+        const words = text.split(" ").map((word, i) => ({ word, start: i, end: i + 1 }));
+        vi.stubGlobal("fetch", vi.fn(async () => fails ? Response.json(null, { status: 503 }) : auditResponse([])));
+        const turns = await attributeSpeakers(text, words, [
+            { speaker: "first", start: 0, end: 3 }, { speaker: "second", start: 3, end: 6 },
+            { speaker: "third", start: 6, end: 7 },
+        ], "offline-key");
+        expect(turns.map(turn => turn.speaker)).toEqual(["Speaker A", "Speaker B", "Speaker C"]);
+    });
+
+
+    it.each([false, true])("keeps speaker attribution separate from the inaudible check (enabled: %s)", async (check) => {
+        const env = buildEnv();
+        const text = "Can it hear you? It can hear me. Owl.";
+        const words = text.split(" ").map((word, index) => ({ word, start: index / 4, end: (index + 1) / 4 }));
+        const segments = [{ text, start: 0, end: 2.25 }];
+        Object.assign(env.vault, {
+            readBinary: async () => new ArrayBuffer(8),
+            read: async () => [
+                "```yaml", "steps:", "  - name: audio", "    type: audio_transcription",
+                '    file: "{{ input_file }}"', "    unclear_audio_review: " + check,
+                "  - name: cleanup", "    type: llm", "    model: { name: gpt-4.1, temperature: 0 }",
+                "    prompt:", "      - role: user", '        content: "{{ audio }}"', "```",
+            ].join("\n"),
+        });
+        const audioRequests: FormData[] = [];
+        let contextCalls = 0;
+        vi.stubGlobal("fetch", vi.fn(async (url: string, options: RequestInit) => {
+            if (options.body instanceof FormData) {
+                audioRequests.push(options.body);
+                if (options.body.get("model") === "gpt-4o-transcribe-diarize") {
+                    return Response.json({ segments: [
+                        { speaker: "voice_1", start: 0, end: .75 },
+                        { speaker: "voice_2", start: 1.25, end: 2 },
+                    ] });
+                }
+                return Response.json({ text, segments, words });
+            }
+            if (url.endsWith("/responses")) {
+                contextCalls++;
+                const request = JSON.parse(String(options.body));
+                const spans = JSON.parse(request.input);
+                expect(spans.map((row: unknown[]) => row.slice(1))).toEqual([
+                    ["A", "Can it hear"], ["?", "you?"], ["?", "It"], ["B", "can hear me."], ["?", "Owl."],
+                ]);
+                return auditResponse([{ span: spans[1][0], speaker: "A" }, { span: spans[2][0], speaker: "B" }]);
+            }
+            const request = JSON.parse(String(options.body));
+            const transcript = request.messages.find((message: { role: string }) => message.role === "user").content;
+            return Response.json({ choices: [{ message: { content: transcript.replace("hear you", "see them") } }] });
+        }));
+        const engine = new PipelineEngine({ ...DEFAULT_SETTINGS }, env.vault as any, null, env.app as any);
+        const assign = vi.fn(async () => new Map([["Speaker A", "[[People/Alex|Alex]]"]]));
+        const result = await engine.runPipeline(env.journal, env.audio, env.pipelineFile, undefined, undefined, undefined, undefined, assign);
+        expect(audioRequests).toHaveLength(check ? 3 : 2);
+        expect(audioRequests.filter(body => body.get("temperature") === "0.2")).toHaveLength(check ? 1 : 0);
+        expect(audioRequests.find(body => body.getAll("timestamp_granularities[]").includes("word"))?.get("model")).toBe("whisper-1");
+        expect(contextCalls).toBe(1);
+        expect(assign).toHaveBeenCalledOnce();
+        expect(result).toBe("**[[People/Alex|Alex]]:** Can it hear you?\n\n**Speaker B:** It can hear me.\n\n**Speaker unclear:** Owl.");
+    });
+
     it("keeps one log and one note, and records tagging vs matching corrections", async () => {
         const env = buildEnv();
         const engine = new PipelineEngine({ ...DEFAULT_SETTINGS, openaiKey: "test-key" }, env.vault as any, null, env.app as any);
