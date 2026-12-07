@@ -52,7 +52,7 @@ export class SpeakerAssignmentModal extends Modal {
         this.modalEl.classList.add("transcription-speaker-modal");
         const content = this.contentEl;
         content.createEl("p", { text: this.recording.name, cls: "transcription-speaker-recording" });
-        content.createEl("p", { text: "Link each voice to a person’s note, or keep its speaker label." });
+        content.createEl("p", { text: "Choose a note for each voice you want to name." });
         for (const sample of this.speakers) {
             const row = content.createDiv({ cls: "transcription-speaker-row" });
             const details = row.createDiv();
@@ -87,11 +87,6 @@ export class SpeakerAssignmentModal extends Modal {
             };
         }
         const buttons = content.createDiv({ cls: "modal-button-container" });
-        const keep = buttons.createEl("button", { text: "Keep speaker labels" });
-        keep.onclick = () => {
-            this.selected.clear();
-            this.close();
-        };
         const save = buttons.createEl("button", { text: "Continue", cls: "mod-cta" });
         save.onclick = () => this.close();
     }
