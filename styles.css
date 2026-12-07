@@ -63,6 +63,7 @@
 .is-phone .transcription-file-list .setting-item.transcription-recording-row .setting-item-control > button.mod-cta {
     flex-grow: 1;
     width: auto;
+    padding-inline: var(--size-4-1);
 }
 
 .transcription-file-list .transcription-recording-row .transcription-speaker-toggle {
