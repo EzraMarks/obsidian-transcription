@@ -79,13 +79,10 @@
     flex: 2 0 min-content;
     max-width: max-content;
     white-space: normal;
-    text-align: start;
+    text-align: end;
 }
 
-.is-phone .transcription-speaker-toggle .checkbox-container {
-    flex: none;
-    order: -1;
-}
+.is-phone .transcription-speaker-toggle .checkbox-container { flex: none; }
 
 .transcription-speaker-toggle .checkbox-container { margin: 0; }
 .transcription-speaker-toggle > span { cursor: pointer; }
