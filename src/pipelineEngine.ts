@@ -7,7 +7,7 @@ import {
 } from "./engines/autoWikilinkEngine";
 import { AudioTranscriptionEngine, CheckUnavailable, DIARIZATION_MODEL, VERIFIER } from "./engines/audioTranscriptionEngine";
 import { attributeSpeakers, hasSpeakerTurns, markSpeakerTurns, preservesSpeakerWording, renderSpeakerTurns,
-    type SpeakerAssignments, type SpeakerSample, type SpeakerTranscript,
+    type SpeakerAssignments, type SpeakerAuditReport, type SpeakerSample, type SpeakerTranscript,
 } from "./engines/speakerAttribution";
 import { SEMANTIC_MODEL, triageSmallDifferences } from "./engines/semanticTriage";
 import {
@@ -554,7 +554,13 @@ export class PipelineEngine {
             ? await this.audioTranscriptionEngine.transcribeWithSpeakers(audioFile, check, signal)
             : await this.audioTranscriptionEngine.transcribeWithCheck(audioFile, signal);
         const timing = result.speakerTiming;
-        const turns = timing ? await attributeSpeakers(result.text, timing.words, timing.segments, this.settings.openaiKey, signal) : [];
+        const logSpeakerAudit = (report: SpeakerAuditReport) => {
+            if (loggedStep) loggedStep.details = { ...loggedStep.details, speakerAudit: report };
+        };
+        const turns = timing
+            ? await attributeSpeakers(result.text, timing.words, timing.segments, this.settings.openaiKey, signal, logSpeakerAudit)
+            : [];
+        if (speakerMode && !timing) logSpeakerAudit({ status: "timing_unavailable" });
         if (signal?.aborted) throw new UserCancelledError();
         if (speakerMode) audio.speakerFile = audioFile;
         const withSpeakers = (text: string) => {

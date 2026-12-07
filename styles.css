@@ -82,7 +82,7 @@
 
 .is-phone .transcription-file-list .transcription-recording-row .transcription-speaker-toggle {
     white-space: normal;
-    text-align: end;
+    text-align: start;
 }
 
 .is-phone .transcription-speaker-toggle .checkbox-container { flex: none; }

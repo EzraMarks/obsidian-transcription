@@ -447,6 +447,28 @@ describe("run log lifecycle through pause and resume", () => {
         expect(parts.join("")).toBe(text);
     });
 
+    it("splits an unassigned span that finishes one speaker's clause and starts another's question", async () => {
+        const text = "The repair cost far more than I budgeted did you ask for a discount?";
+        const words = text.split(" ").map((word, i) => ({ word, start: i / 4, end: (i + 1) / 4 }));
+        const log = vi.fn();
+        vi.stubGlobal("fetch", vi.fn(async (_url: string, options: RequestInit) => {
+            const request = JSON.parse(String(options.body));
+            expect(request.instructions).toContain("only one word and Whisper omitted punctuation");
+            expect(JSON.parse(request.input)).toEqual([
+                [1, "A", "The repair cost far more than I"], [2, "?", "budgeted did"], [3, "B", "you ask for a discount?"],
+            ]);
+            return auditResponse([{ span: 2, parts: [{ speaker: "A", text: "budgeted" }, { speaker: "B", text: "did" }] }]);
+        }));
+        const turns = await attributeSpeakers(text, words, [
+            { speaker: "first", start: 0, end: 1.75 }, { speaker: "second", start: 2.25, end: 3.5 },
+        ], "offline-key", undefined, log);
+        const rendered = turns.map((turn, i) => [turn.speaker, text.slice(turn.offset, turns[i + 1]?.offset)]);
+        expect(rendered).toEqual([
+            ["Speaker A", "The repair cost far more than I budgeted "], ["Speaker B", "did you ask for a discount?"],
+        ]);
+        expect(log).toHaveBeenCalledWith({ status: "ok", model: expect.any(String), spansSent: 3, editsProposed: 1, editsApplied: 1 });
+    });
+
     it("ignores duplicate, ambiguous, incomplete and mid-word edits while applying valid edits", async () => {
         const text = "We stop here now then stop here now. No changes here. Another speaker. Keep this whole. Don't split words. Same at the end.";
         const words = text.split(" ").map((word, i) => ({ word, start: i / 4, end: (i + 1) / 4 }));
@@ -491,12 +513,16 @@ describe("run log lifecycle through pause and resume", () => {
     it.each([false, true])("preserves timing labels and a brief third speaker when there are no edits (request fails: %s)", async (fails) => {
         const text = "First speaker talks. Another speaker replies. Hello.";
         const words = text.split(" ").map((word, i) => ({ word, start: i, end: i + 1 }));
+        const report = vi.fn();
         vi.stubGlobal("fetch", vi.fn(async () => fails ? Response.json(null, { status: 503 }) : auditResponse([])));
         const turns = await attributeSpeakers(text, words, [
             { speaker: "first", start: 0, end: 3 }, { speaker: "second", start: 3, end: 6 },
             { speaker: "third", start: 6, end: 7 },
-        ], "offline-key");
+        ], "offline-key", undefined, report);
         expect(turns.map(turn => turn.speaker)).toEqual(["Speaker A", "Speaker B", "Speaker C"]);
+        expect(report).toHaveBeenCalledWith(expect.objectContaining(fails
+            ? { status: "http_error", httpStatus: 503 }
+            : { status: "ok", editsProposed: 0, editsApplied: 0 }));
     });
 
 
@@ -542,7 +568,14 @@ describe("run log lifecycle through pause and resume", () => {
         }));
         const engine = new PipelineEngine({ ...DEFAULT_SETTINGS }, env.vault as any, null, env.app as any);
         const assign = vi.fn(async () => new Map([["Speaker A", "[[People/Alex|Alex]]"]]));
-        const result = await engine.runPipeline(env.journal, env.audio, env.pipelineFile, undefined, undefined, undefined, undefined, assign);
+        const runLog = new RunLog(env.vault as any, "Logs", {
+            pluginVersion: "test", pipelinePath: env.pipelineFile.path, audioPath: env.audio.path,
+        });
+        const result = await engine.runPipeline(env.journal, env.audio, env.pipelineFile, runLog, undefined, undefined, undefined, assign);
+        const saved = JSON.parse(env.memory.files.get(runLog.filePath)!);
+        expect(saved.steps[0].details.speakerAudit).toEqual({
+            status: "ok", model: expect.any(String), spansSent: 5, editsProposed: 2, editsApplied: 2,
+        });
         expect(audioRequests).toHaveLength(check ? 3 : 2);
         expect(audioRequests.filter(body => body.get("temperature") === "0.2")).toHaveLength(check ? 1 : 0);
         expect(audioRequests.find(body => body.getAll("timestamp_granularities[]").includes("word"))?.get("model")).toBe("whisper-1");
