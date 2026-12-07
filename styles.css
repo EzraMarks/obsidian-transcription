@@ -60,6 +60,11 @@
 }
 
 /* Let the recording controls share the row before the button fills its own line. */
+.is-phone .transcription-file-list .transcription-recording-row .setting-item-control {
+    flex-basis: 100%;
+    container: transcription-recording-controls / inline-size;
+}
+
 .is-phone .transcription-file-list .setting-item.transcription-recording-row .setting-item-control > button.mod-cta {
     flex-grow: 1;
     width: auto;
@@ -76,13 +81,15 @@
 }
 
 .is-phone .transcription-file-list .transcription-recording-row .transcription-speaker-toggle {
-    flex: 2 0 min-content;
-    max-width: max-content;
     white-space: normal;
     text-align: end;
 }
 
 .is-phone .transcription-speaker-toggle .checkbox-container { flex: none; }
+
+@container transcription-recording-controls (max-width: 18rem) {
+    .transcription-speaker-toggle > span { inline-size: min-content; }
+}
 
 .transcription-speaker-toggle .checkbox-container { margin: 0; }
 .transcription-speaker-toggle > span { cursor: pointer; }
