@@ -453,7 +453,6 @@ describe("run log lifecycle through pause and resume", () => {
         const log = vi.fn();
         vi.stubGlobal("fetch", vi.fn(async (_url: string, options: RequestInit) => {
             const request = JSON.parse(String(options.body));
-            expect(request.instructions).toContain("only one word and Whisper omitted punctuation");
             expect(JSON.parse(request.input)).toEqual([
                 [1, "A", "The repair cost far more than I"], [2, "?", "budgeted did"], [3, "B", "you ask for a discount?"],
             ]);
