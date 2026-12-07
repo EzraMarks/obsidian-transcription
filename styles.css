@@ -76,13 +76,16 @@
 }
 
 .is-phone .transcription-file-list .transcription-recording-row .transcription-speaker-toggle {
-    flex: 3 0 min-content;
+    flex: 2 0 min-content;
     max-width: max-content;
     white-space: normal;
     text-align: start;
 }
 
-.is-phone .transcription-speaker-toggle .checkbox-container { flex: none; }
+.is-phone .transcription-speaker-toggle .checkbox-container {
+    flex: none;
+    order: -1;
+}
 
 .transcription-speaker-toggle .checkbox-container { margin: 0; }
 .transcription-speaker-toggle > span { cursor: pointer; }
