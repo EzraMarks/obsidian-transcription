@@ -465,10 +465,19 @@ describe("run log lifecycle through pause and resume", () => {
         expect(rendered).toEqual([
             ["Speaker A", "The repair cost far more than I budgeted "], ["Speaker B", "did you ask for a discount?"],
         ]);
-        expect(log).toHaveBeenCalledWith({ status: "ok", model: expect.any(String), spansSent: 3, editsProposed: 1, editsApplied: 1 });
+        expect(log).toHaveBeenCalledWith({ status: "ok", model: expect.any(String), spansSent: 3, editsProposed: 1, editsApplied: 1,
+            durationMs: expect.any(Number), spans: [
+                { id: 1, startSeconds: 0, endSeconds: 1.75, before: "A", outcome: "not_proposed" },
+                { id: 2, startSeconds: 1.75, endSeconds: 2.25, before: "?", outcome: "applied", after: [
+                    { startSeconds: 1.75, speaker: "A" }, { startSeconds: 2, speaker: "B" },
+                ] },
+                { id: 3, startSeconds: 2.25, endSeconds: 3.5, before: "B", outcome: "not_proposed" },
+            ],
+        });
     });
 
     it("ignores duplicate, ambiguous, incomplete and mid-word edits while applying valid edits", async () => {
+        const log = vi.fn();
         const text = "We stop here now then stop here now. No changes here. Another speaker. Keep this whole. Don't split words. Same at the end.";
         const words = text.split(" ").map((word, i) => ({ word, start: i / 4, end: (i + 1) / 4 }));
         vi.stubGlobal("fetch", vi.fn(async () => auditResponse([
@@ -482,7 +491,10 @@ describe("run log lifecycle through pause and resume", () => {
         const turns = await attributeSpeakers(text, words, [
             { speaker: "first", start: 0, end: 2.75 }, { speaker: "second", start: 2.75, end: 3.25 },
             { speaker: "first", start: 3.25, end: 6 },
-        ], "offline-key");
+        ], "offline-key", undefined, log);
+        expect(log.mock.calls[0][0].spans.map((span: { outcome: string }) => span.outcome)).toEqual([
+            "invalid_split", "duplicate", "applied", "invalid_split", "invalid_split", "invalid_edit",
+        ]);
         expect(turns.map((turn, i) => [turn.speaker, text.slice(turn.offset, turns[i + 1]?.offset).trim()])).toEqual([
             ["Speaker A", "We stop here now then stop here now. No changes here."],
             [undefined, "Another speaker."],
@@ -572,9 +584,10 @@ describe("run log lifecycle through pause and resume", () => {
         });
         const result = await engine.runPipeline(env.journal, env.audio, env.pipelineFile, runLog, undefined, undefined, undefined, assign);
         const saved = JSON.parse(env.memory.files.get(runLog.filePath)!);
-        expect(saved.steps[0].details.speakerAudit).toEqual({
-            status: "ok", model: expect.any(String), spansSent: 5, editsProposed: 2, editsApplied: 2,
-        });
+        const audit = saved.steps[0].details.speakerAudit;
+        expect(audit).toMatchObject({ status: "ok", model: expect.any(String), spansSent: 5, editsProposed: 2, editsApplied: 2 });
+        expect(audit.spans).toHaveLength(5);
+        expect(JSON.stringify(audit)).not.toContain("you?");
         expect(audioRequests).toHaveLength(check ? 3 : 2);
         expect(audioRequests.filter(body => body.get("temperature") === "0.2")).toHaveLength(check ? 1 : 0);
         expect(audioRequests.find(body => body.getAll("timestamp_granularities[]").includes("word"))?.get("model")).toBe("whisper-1");

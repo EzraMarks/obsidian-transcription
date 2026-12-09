@@ -558,7 +558,7 @@ export class PipelineEngine {
             if (loggedStep) loggedStep.details = { ...loggedStep.details, speakerAudit: report };
         };
         const turns = timing
-            ? await attributeSpeakers(result.text, timing.words, timing.segments, this.settings.openaiKey, signal, logSpeakerAudit)
+            ? await attributeSpeakers(result.text, timing.words, timing.segments, this.settings.openaiKey, signal, loggedStep ? logSpeakerAudit : undefined)
             : [];
         if (speakerMode && !timing) logSpeakerAudit({ status: "timing_unavailable" });
         if (signal?.aborted) throw new UserCancelledError();
@@ -632,6 +632,7 @@ export class PipelineEngine {
             flagged,
             marked: spans.length,
             markedSeconds: summary.seconds,
+            markedRanges: spans.map(({ startTime, endTime }) => ({ startSeconds: startTime, endSeconds: endTime })),
             unchecked: unchecked.length,
             uncheckedSeconds: summary.uncheckedSeconds,
             ...(incompleteFrom !== undefined ? { incompleteFrom: Math.round(incompleteFrom) } : {}),

@@ -268,6 +268,7 @@ describe("automatic markers", () => {
         const saved = [...memory.files.values()].join("\n");
         expect(JSON.parse(saved).steps[0].details.unclearAudio).toEqual({
             status: "marked", agreement: expect.any(Number), durationSeconds: 15, flagged: 1, marked: 1, markedSeconds: 3,
+            markedRanges: [{ startSeconds: expect.closeTo(7.04), endSeconds: 10 }],
             unchecked: 0, uncheckedSeconds: 0,
         });
         expect(saved).not.toMatch(/guard|planks|sprint/); // nothing from the second pass
