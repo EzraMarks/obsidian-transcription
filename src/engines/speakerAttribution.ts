@@ -1,5 +1,3 @@
-import { SEMANTIC_MODEL } from "./semanticTriage";
-
 const LETTER_OR_NUMBER = new RegExp("[\\p{L}\\p{N}]", "u");
 const SPEECH_WORD = new RegExp("[\\p{L}\\p{N}]+(?:['’][\\p{L}\\p{N}]+)*", "gu");
 const AUDIO_GAP = /<audio-gap\b[^>]*\/>/g;
@@ -117,6 +115,7 @@ interface SpeakerSpan {
 const UNKNOWN_SPEAKER = "?";
 const SPEAKER_PREFIX = "Speaker ";
 const SPAN_WORD_LIMIT = 24;
+const SPEAKER_AUDIT_MODEL = "gpt-6.1-terra";
 const AUDIT_TIMEOUT_MS = 60_000;
 
 const AUDIT_PROMPT = [
@@ -263,7 +262,7 @@ async function auditSpeakers(
     spans: SpeakerSpan[], labels: ReadonlySet<string>, apiKey: string, signal?: AbortSignal,
 ): Promise<{ edits: Map<number, SpeakerTurn[]>; outcomes?: Map<number, EditOutcome>; report: SpeakerAuditReport }> {
     const failed = (status: SpeakerAuditReport["status"], httpStatus?: number) => ({
-        edits: new Map<number, SpeakerTurn[]>(), report: { status, model: SEMANTIC_MODEL, spansSent: spans.length, httpStatus },
+        edits: new Map<number, SpeakerTurn[]>(), report: { status, model: SPEAKER_AUDIT_MODEL, spansSent: spans.length, httpStatus },
     });
     if (signal?.aborted) return { edits: new Map(), report: { status: "cancelled" } };
     const controller = new AbortController();
@@ -275,7 +274,7 @@ async function auditSpeakers(
             method: "POST", signal: controller.signal,
             headers: { Authorization: "Bearer " + apiKey, "Content-Type": "application/json" },
             body: JSON.stringify({
-                model: SEMANTIC_MODEL, reasoning: { effort: "low" }, store: false, max_output_tokens: 6000,
+                model: SPEAKER_AUDIT_MODEL, reasoning: { effort: "low" }, store: false, max_output_tokens: 6000,
                 instructions: AUDIT_PROMPT,
                 input: JSON.stringify(spans.map(({ id, speaker, text, pause }) => pause === undefined
                     ? [id, speaker, text] : [id, speaker, text, pause])),
@@ -299,7 +298,7 @@ async function auditSpeakers(
         }
         if (!Array.isArray(proposed)) return failed("invalid_response");
         const { edits, outcomes } = readEdits(proposed, spans, labels);
-        return { edits, outcomes, report: { status: "ok", model: SEMANTIC_MODEL, spansSent: spans.length,
+        return { edits, outcomes, report: { status: "ok", model: SPEAKER_AUDIT_MODEL, spansSent: spans.length,
             editsProposed: proposed.length, editsApplied: edits.size } };
     } catch {
         if (signal?.aborted) return failed("cancelled");

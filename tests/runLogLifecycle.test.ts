@@ -453,6 +453,7 @@ describe("run log lifecycle through pause and resume", () => {
         const log = vi.fn();
         vi.stubGlobal("fetch", vi.fn(async (_url: string, options: RequestInit) => {
             const request = JSON.parse(String(options.body));
+            expect(request).toMatchObject({ model: "gpt-6.1-terra", reasoning: { effort: "low" } });
             expect(JSON.parse(request.input)).toEqual([
                 [1, "A", "The repair cost far more than I"], [2, "?", "budgeted did"], [3, "B", "you ask for a discount?"],
             ]);
@@ -585,7 +586,7 @@ describe("run log lifecycle through pause and resume", () => {
         const result = await engine.runPipeline(env.journal, env.audio, env.pipelineFile, runLog, undefined, undefined, undefined, assign);
         const saved = JSON.parse(env.memory.files.get(runLog.filePath)!);
         const audit = saved.steps[0].details.speakerAudit;
-        expect(audit).toMatchObject({ status: "ok", model: expect.any(String), spansSent: 5, editsProposed: 2, editsApplied: 2 });
+        expect(audit).toMatchObject({ status: "ok", model: "gpt-6.1-terra", spansSent: 5, editsProposed: 2, editsApplied: 2 });
         expect(audit.spans).toHaveLength(5);
         expect(JSON.stringify(audit)).not.toContain("you?");
         expect(audioRequests).toHaveLength(check ? 3 : 2);
